@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
@@ -60,6 +61,79 @@ def infer_base_quote(name: str) -> tuple[str, str]:
     if n.endswith("USD"):
         return n[:-3], "USD"
     return n, "AUTO"
+
+
+def parse_scale_suffix(name: str) -> float:
+    """从 SHIBx1M 这样的名称里解析放大倍数。"""
+    m = re.search(r"x(\d+)([KMBT])?$", name or "", re.I)
+    if not m:
+        return 1.0
+    num = int(m.group(1))
+    unit = (m.group(2) or "").upper()
+    mult = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}.get(unit, 1.0)
+    value = num * mult
+    return value if value >= 1 else 1.0
+
+
+def format_scale(scale: float) -> str:
+    if not scale or scale <= 1:
+        return "×1"
+    return "×" + f"{scale:,.0f}"
+
+
+def scale_suffix(scale: float) -> str:
+    if not scale or scale <= 1:
+        return ""
+    for unit, value in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if scale >= value and abs(scale / value - round(scale / value)) < 1e-9:
+            return f"x{int(round(scale / value))}{unit}"
+    return f"x{int(round(scale))}"
+
+
+def strip_scale_suffix(name: str) -> str:
+    return re.sub(r"x\d+([KMBT])?$", "", name or "", flags=re.I).strip()
+
+
+def make_scaled_name(base: str, scale: float) -> str:
+    base = strip_scale_suffix(base) or "COIN"
+    suffix = scale_suffix(scale)
+    if not suffix:
+        return base[:NAME_MAX]
+    keep = max(1, NAME_MAX - len(suffix))
+    return (base[:keep] + suffix)[:NAME_MAX]
+
+
+def scale_bars(bars: list[Bar], scale: float) -> list[Bar]:
+    if not scale or abs(scale - 1.0) < 1e-12:
+        return bars
+    return [
+        Bar(
+            date=b.date,
+            open=b.open * scale,
+            high=b.high * scale,
+            low=b.low * scale,
+            close=b.close * scale,
+            volume=b.volume,
+            amount=b.amount * scale,
+        )
+        for b in bars
+    ]
+
+
+def suggest_scale(bars: list[Bar], target: float = 1.0) -> float:
+    """低价币自动选一个 10 的幂，把最新价抬到 target 附近。"""
+    if not bars:
+        return 1.0
+    last = bars[-1].close
+    if last <= 0 or last >= 0.01:
+        return 1.0
+    n = max(0, math.ceil(math.log10(target / last)))
+    scale = 10.0 ** n
+    max_high = max(b.high for b in bars)
+    limit = 2147483647 / 100  # 日线价格 int32 × 100
+    while scale > 1 and max_high * scale >= limit:
+        scale /= 10
+    return scale
 
 
 class TdxExternalManager:
@@ -121,6 +195,7 @@ class TdxExternalManager:
                 "为避免破坏数据，已停止操作。"
             )
         result: list[Instrument] = []
+        meta = self.load_meta()
         for offset in range(0, len(raw), RECORD_SIZE):
             rec = raw[offset : offset + RECORD_SIZE]
             code = rec[0:6].decode("ascii", errors="ignore").strip("\x00 ")
@@ -134,6 +209,8 @@ class TdxExternalManager:
             )
             day_path = self.day_dir / f"sz{code}.day"
             bars, first_date, last_date, size = self._day_edges(day_path)
+            info = meta.get(code, {})
+            scale = float(info.get("scale") or parse_scale_suffix(name) or 1.0)
             result.append(
                 Instrument(
                     code=code,
@@ -145,6 +222,7 @@ class TdxExternalManager:
                     first_date=first_date,
                     last_date=last_date,
                     size=size,
+                    scale=scale,
                 )
             )
         return sorted(result, key=lambda x: x.code)
@@ -183,8 +261,8 @@ class TdxExternalManager:
         highs = [b.high for b in bars]
         if min(lows) < 0.005:
             raise TdxError(
-                "该币价格低于 0.005，通达信日线按 0.01 精度存储，"
-                "K 线会被压成一条直线。请换一个价格更高的币，或改用其他品种代码。"
+                "放大后价格仍低于 0.005，通达信日线按 0.01 精度存储，"
+                "K 线会被压成一条直线。请增大放大倍数（低价币放大）。"
             )
         if max(highs) >= 21_000_000:
             raise TdxError("该币价格超过 2100 万，超出通达信日线整数范围，暂不支持。")
@@ -227,6 +305,7 @@ class TdxExternalManager:
         quote: str,
         provider: str,
         pair: str,
+        scale: float = 1.0,
     ) -> Instrument:
         self.validate()
         self.ensure_closed()
@@ -236,14 +315,18 @@ class TdxExternalManager:
         existing = self.read_instruments()
         if any(i.name.upper() == name for i in existing):
             raise TdxError(f"已存在同名品种 {name}，请直接用“更新选中”。")
-        self.validate_bars(bars)
+        scale = float(scale or 1.0)
+        if scale <= 0:
+            raise TdxError(f"放大倍数不合法：{scale}")
+        scaled_bars = scale_bars(bars, scale)
+        self.validate_bars(scaled_bars)
         code = self.next_code()
         self.backup(f"add_{code}_{name}")
 
         txt_path = self.txt_dir / f"{name}.txt"
-        self.write_txt(txt_path, bars)
+        self.write_txt(txt_path, scaled_bars)
         day_path = self.day_dir / f"sz{code}.day"
-        self.write_day(day_path, bars)
+        self.write_day(day_path, scaled_bars)
 
         raw = self.ext_file.read_bytes() if self.ext_file.exists() else b""
         rec = self.build_record(code, name, str(txt_path), precision=2)
@@ -256,6 +339,7 @@ class TdxExternalManager:
                 "quote": quote,
                 "provider": provider,
                 "pair": pair,
+                "scale": scale,
                 "updated": dt.datetime.now().isoformat(timespec="seconds"),
             },
         )
@@ -264,25 +348,120 @@ class TdxExternalManager:
     def update_instrument(self, code: str, bars: list[Bar]) -> Instrument:
         self.validate()
         self.ensure_closed()
-        self.validate_bars(bars)
         instruments = {i.code: i for i in self.read_instruments()}
         if code not in instruments:
             raise TdxError(f"没有找到品种 {code}")
         inst = instruments[code]
+        meta = self.load_meta()
+        info = meta.get(code, {})
+        scale = float(info.get("scale") or parse_scale_suffix(inst.name) or 1.0)
+        scaled_bars = scale_bars(bars, scale)
+        self.validate_bars(scaled_bars)
         self.backup(f"update_{code}_{inst.name}")
 
         day_path = self.day_dir / f"sz{code}.day"
-        self.write_day(day_path, bars)
+        self.write_day(day_path, scaled_bars)
         txt_path = self.txt_dir / f"{inst.name}.txt"
-        self.write_txt(txt_path, bars)
+        self.write_txt(txt_path, scaled_bars)
         self.rewrite_record_path(code, str(txt_path))
-        meta = self.load_meta()
-        info = meta.get(code, {})
         info["name"] = inst.name
+        info["scale"] = scale
         info["updated"] = dt.datetime.now().isoformat(timespec="seconds")
         meta[code] = info
         self.save_meta(meta)
         return next(i for i in self.read_instruments() if i.code == code)
+
+    def rescale_instrument(self, code: str, new_scale: float, new_name: str = "") -> Instrument:
+        """按 old_scale -> new_scale 重写日线，不重新拉行情。"""
+        self.validate()
+        self.ensure_closed()
+        instruments = {i.code: i for i in self.read_instruments()}
+        if code not in instruments:
+            raise TdxError(f"没有找到品种 {code}")
+        inst = instruments[code]
+        meta = self.load_meta()
+        info = meta.get(code, {})
+        old_scale = float(info.get("scale") or parse_scale_suffix(inst.name) or 1.0)
+        new_scale = float(new_scale or 1.0)
+        if new_scale <= 0:
+            raise TdxError(f"放大倍数不合法：{new_scale}")
+        if abs(new_scale - old_scale) < 1e-12:
+            return inst
+
+        new_name = (new_name or make_scaled_name(strip_scale_suffix(inst.name), new_scale)).strip().upper()
+        if not new_name or len(new_name) > NAME_MAX or not re.fullmatch(r"[A-Za-z0-9._-]+", new_name):
+            raise TdxError(f"品种简称不合法：{new_name}（最多 {NAME_MAX} 个英文字符）")
+
+        if not inst.day_path.exists():
+            raise TdxError(f"日线文件不存在：{inst.day_path}")
+        raw = inst.day_path.read_bytes()
+        if len(raw) % DAY_SIZE != 0:
+            raise TdxError(f"日线文件大小异常：{len(raw)} 字节")
+        ratio = new_scale / old_scale
+        chunks: list[bytes] = []
+        min_price = 10**18
+        for off in range(0, len(raw), DAY_SIZE):
+            date, o, h, l, c, amt, vol, res = struct.unpack("<IiiiifII", raw[off : off + DAY_SIZE])
+            vals = [int(round(v * ratio)) for v in (o, h, l, c)]
+            if any(v < -2**31 or v > 2**31 - 1 for v in vals):
+                raise TdxError("放大后价格超出通达信日线整数范围，请减小倍数。")
+            min_price = min(min_price, min(vals) / 100)
+            chunks.append(struct.pack("<IiiiifII", date, vals[0], vals[1], vals[2], vals[3], float(amt * ratio), vol, res))
+        if min_price < 0.005:
+            raise TdxError("放大倍数太小，最低价仍低于 0.005，K 线会被压平。请选更大的倍数。")
+        self.backup(f"rescale_{code}_{inst.name}")
+        _atomic_write(inst.day_path, b"".join(chunks))
+        self.rewrite_record_name(code, new_name)
+        new_txt = self.txt_dir / f"{new_name}.txt"
+        self.write_txt_from_day(new_txt, inst.day_path)
+        self.rewrite_record_path(code, str(new_txt))
+        info.update({
+            "name": new_name,
+            "scale": new_scale,
+            "updated": dt.datetime.now().isoformat(timespec="seconds"),
+        })
+        meta[code] = info
+        self.save_meta(meta)
+        return next(i for i in self.read_instruments() if i.code == code)
+
+    def rewrite_record_name(self, code: str, new_name: str) -> None:
+        new_name = new_name.strip().upper()
+        if not new_name or len(new_name) > NAME_MAX or not re.fullmatch(r"[A-Za-z0-9._-]+", new_name):
+            raise TdxError(f"品种简称不合法：{new_name}（最多 {NAME_MAX} 个英文字符）")
+        if not self.ext_file.exists():
+            return
+        raw = self.ext_file.read_bytes()
+        chunks = [bytearray(raw[i : i + RECORD_SIZE]) for i in range(0, len(raw), RECORD_SIZE)]
+        changed = False
+        for rec in chunks:
+            if rec[0:6].decode("ascii", errors="ignore").strip(chr(0)).strip() == code:
+                rec[NAME_OFFSET : NAME_OFFSET + NAME_MAX] = bytes(NAME_MAX)
+                nb = new_name.encode("ascii")
+                rec[NAME_OFFSET : NAME_OFFSET + len(nb)] = nb
+                changed = True
+                break
+        if changed:
+            _atomic_write(self.ext_file, b"".join(bytes(r) for r in chunks))
+
+    def write_txt_from_day(self, path: Path, day_path: Path) -> None:
+        raw = day_path.read_bytes()
+        if len(raw) % DAY_SIZE != 0:
+            raise TdxError(f"日线文件大小异常：{len(raw)} 字节")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tab = chr(9)
+        nl = chr(10)
+        with open(tmp, "w", encoding="ascii", newline=nl) as f:
+            for off in range(0, len(raw), DAY_SIZE):
+                date, o, h, l, c, amt, vol, res = struct.unpack(
+                    "<IiiiifII", raw[off : off + DAY_SIZE]
+                )
+                f.write(
+                    str(date) + tab + f"{o/100:.8f}" + tab + f"{h/100:.8f}" + tab
+                    + f"{l/100:.8f}" + tab + f"{c/100:.8f}" + tab
+                    + f"{vol:.8f}" + tab + f"{amt:.2f}" + nl
+                )
+        os.replace(tmp, path)
 
     def delete_instrument(self, code: str) -> None:
         self.validate()

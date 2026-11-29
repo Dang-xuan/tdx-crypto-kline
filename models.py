@@ -27,6 +27,7 @@ class Instrument:
     first_date: str
     last_date: str
     size: int
+    scale: float = 1.0
 
 
 @dataclass

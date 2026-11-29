@@ -3,15 +3,26 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import json
+import math
 import os
 import shutil
+import struct
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from core import TdxError, TdxExternalManager, infer_base_quote
+from core import (
+    TdxError,
+    TdxExternalManager,
+    format_scale,
+    infer_base_quote,
+    make_scaled_name,
+    parse_scale_suffix,
+    strip_scale_suffix,
+    suggest_scale,
+)
 from providers import ProviderError, fetch_daily, normalize_symbol
 
 APP_TITLE = "通达信加密行情工具"
@@ -22,6 +33,24 @@ if getattr(sys, "frozen", False):
 else:
     DATA_ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = DATA_ROOT / "config.json"
+
+SCALE_CHOICES = [
+    "自动", "×1", "×10", "×100", "×1,000", "×10,000", "×100,000",
+    "×1,000,000", "×10,000,000", "×100,000,000", "×1,000,000,000",
+    "×10,000,000,000", "×100,000,000,000", "×1,000,000,000,000",
+]
+
+
+def scale_from_text(text: str, auto: float) -> float:
+    if not text or text == "自动":
+        return auto
+    cleaned = text.replace("×", "").replace(",", "").strip()
+    try:
+        value = float(cleaned)
+        return value if value > 0 else auto
+    except ValueError:
+        return auto
+
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -172,22 +201,24 @@ class App(tk.Tk):
         bar.pack(fill="x")
         self.btn_add = ttk.Button(bar, text="添加品种", command=self.on_add)
         self.btn_update = ttk.Button(bar, text="更新选中", command=self.on_update)
+        self.btn_rescale = ttk.Button(bar, text="低价币放大", command=self.on_rescale)
         self.btn_delete = ttk.Button(bar, text="删除选中", command=self.on_delete)
         self.btn_restore = ttk.Button(bar, text="还原备份", command=self.on_restore)
         self.btn_refresh = ttk.Button(bar, text="刷新列表", command=self.refresh)
         self.btn_open = ttk.Button(bar, text="打开数据目录", command=self.on_open_data)
-        for b in (self.btn_add, self.btn_update, self.btn_delete, self.btn_restore,
-                  self.btn_refresh, self.btn_open):
+        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_delete,
+                  self.btn_restore, self.btn_refresh, self.btn_open):
             b.pack(side="left", padx=(0, 8))
 
         box = ttk.Frame(self, padding=(14, 0, 14, 0))
         box.pack(fill="both", expand=True)
-        columns = ("code", "name", "provider", "bars", "first", "last", "size")
+        columns = ("code", "name", "provider", "scale", "bars", "first", "last", "size")
         self.tree = ttk.Treeview(box, columns=columns, show="headings", selectmode="browse")
         headings = {
             "code": ("代码", 90),
             "name": ("简称", 130),
             "provider": ("数据源", 110),
+            "scale": ("价格放大", 110),
             "bars": ("K线数", 90),
             "first": ("起始", 110),
             "last": ("最新", 110),
@@ -221,7 +252,8 @@ class App(tk.Tk):
     def set_busy(self, busy: bool, text: str = "") -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for b in (self.btn_add, self.btn_update, self.btn_delete, self.btn_restore, self.btn_refresh):
+        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_delete,
+                  self.btn_restore, self.btn_refresh):
             b.configure(state=state)
         if text:
             self.set_status(text)
@@ -253,6 +285,7 @@ class App(tk.Tk):
                     inst.code,
                     inst.name,
                     provider,
+                    format_scale(inst.scale),
                     inst.bars,
                     inst.first_date,
                     inst.last_date,
@@ -285,9 +318,14 @@ class App(tk.Tk):
         values = self.tree.item(code, "values")
         messagebox.showinfo(
             "品种信息",
-            f"代码：{values[0]}\n简称：{values[1]}\n数据源：{values[2] or '未知'}\n"
-            f"K线：{values[3]} 根\n区间：{values[4]} ~ {values[5]}\n"
-            f"在通达信中输入 {values[0]} 即可打开。",
+            f"代码：{values[0]}" + chr(10)
+            + f"简称：{values[1]}" + chr(10)
+            + f"数据源：{values[2] or '未知'}" + chr(10)
+            + f"价格放大：{values[3]}" + chr(10)
+            + f"K线：{values[4]} 根" + chr(10)
+            + f"区间：{values[5]} ~ {values[6]}" + chr(10)
+            + f"在通达信中输入 {values[0]} 即可打开。" + chr(10)
+            + f"真实价格 = 通达信显示价格 ÷ 放大倍数。",
             parent=self,
         )
 
@@ -310,6 +348,15 @@ class App(tk.Tk):
         save_config(self.cfg)
         self._make_manager()
         self.refresh()
+
+    def on_rescale(self) -> None:
+        if self.busy or not self.manager:
+            return
+        code = self.selected_code()
+        if not code:
+            messagebox.showinfo("提示", "请先在列表中选择一个品种。", parent=self)
+            return
+        RescaleDialog(self, code)
 
     def on_add(self) -> None:
         if self.busy:
@@ -424,12 +471,13 @@ class AddDialog(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.title("添加加密货币")
-        self.geometry("620x400")
+        self.geometry("640x480")
         self.resizable(False, False)
         self.transient(app)
         self.grab_set()
         self.result = None
         self.busy = False
+        self.auto_scale = 1.0
         self._build()
 
     def _build(self) -> None:
@@ -456,22 +504,33 @@ class AddDialog(tk.Toplevel):
         ttk.Entry(frm, textvariable=self.name_var, width=28).grid(row=2, column=1, sticky="w", **pad)
         ttk.Label(frm, text="最多 8 个英文字符").grid(row=2, column=2, sticky="w", **pad)
 
-        self.preview = tk.Text(frm, height=6, width=70, font=("Consolas", 9), wrap="word")
-        self.preview.grid(row=3, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
+        ttk.Label(frm, text="价格放大").grid(row=3, column=0, sticky="w", **pad)
+        self.scale_var = tk.StringVar(value="自动")
+        ttk.Combobox(
+            frm, textvariable=self.scale_var, values=SCALE_CHOICES,
+            width=18, state="readonly",
+        ).grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(frm, text="低价币自动放大，K线形状和指标不变").grid(
+            row=3, column=2, sticky="w", **pad
+        )
+
+        self.preview = tk.Text(frm, height=7, width=70, font=("Consolas", 9), wrap="word")
+        self.preview.grid(row=4, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
         self.preview.insert("1.0", "先点“获取数据”，程序会同时查询各平台，自动选历史最长的一家。")
         self.preview.configure(state="disabled")
 
         bar = ttk.Frame(frm)
-        bar.grid(row=4, column=0, columnspan=3, sticky="we", padx=14, pady=(8, 4))
+        bar.grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(8, 4))
         self.btn_fetch = ttk.Button(bar, text="获取数据", command=self.fetch)
         self.btn_fetch.pack(side="left")
         self.btn_add = ttk.Button(bar, text="添加", command=self.add, state="disabled")
         self.btn_add.pack(side="left", padx=8)
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         self.progress = ttk.Progressbar(frm, mode="indeterminate")
-        self.progress.grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 2))
+        self.progress.grid(row=6, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 2))
 
         self.symbol_var.trace_add("write", lambda *a: self._on_symbol_change())
+        self.scale_var.trace_add("write", lambda *a: self._apply_scale_preview())
         self.bind("<Return>", lambda e: self.fetch())
 
     def _on_symbol_change(self) -> None:
@@ -515,16 +574,29 @@ class AddDialog(tk.Toplevel):
         self.progress.stop()
         self.btn_fetch.configure(state="normal")
         self.result = res
-        base, _ = normalize_symbol(self.symbol_var.get())
-        self.name_var.set((base + res.quote)[:8] if res.quote in ("USD", "USDT") else base[:8])
-        text = (
-            f"数据源：{res.provider}    {res.pair}    计价：{res.quote}\n"
-            f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线\n"
-            f"最新收盘：{res.bars[-1].close:g}\n"
-            f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}"
-        )
-        self._set_preview(text)
+        self.auto_scale = suggest_scale(res.bars)
+        self.scale_var.set("自动")
+        self._apply_scale_preview()
         self.btn_add.configure(state="normal")
+
+    def _apply_scale_preview(self) -> None:
+        if not self.result:
+            return
+        res = self.result
+        scale = scale_from_text(self.scale_var.get(), self.auto_scale)
+        base, _ = normalize_symbol(self.symbol_var.get())
+        name_base = base if scale > 1 else (base + (res.quote if res.quote in ("USD", "USDT") else ""))
+        self.name_var.set(make_scaled_name(name_base, scale))
+        raw = res.bars[-1].close
+        text = (chr(10)).join([
+            f"数据源：{res.provider}    {res.pair}    计价：{res.quote}（已自动选历史最长）",
+            f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
+            f"原始最新价：{raw:.8g}",
+            f"价格放大：{format_scale(scale)}    →    显示最新价：{raw * scale:.6g}",
+            f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
+            "成交量不变，成交额同步放大；K线形状和指标不变。",
+        ])
+        self._set_preview(text)
 
     def _fetch_error(self, exc: Exception) -> None:
         self.busy = False
@@ -541,6 +613,7 @@ class AddDialog(tk.Toplevel):
             messagebox.showwarning("提示", "请填写品种简称。", parent=self)
             return
         base, _ = normalize_symbol(self.symbol_var.get())
+        scale = scale_from_text(self.scale_var.get(), self.auto_scale)
         try:
             self.app.manager.ensure_closed()  # type: ignore[union-attr]
         except Exception as exc:
@@ -549,7 +622,7 @@ class AddDialog(tk.Toplevel):
         try:
             inst = self.app.manager.add_instrument(  # type: ignore[union-attr]
                 name, self.result.bars, base, self.result.quote,
-                self.result.provider, self.result.pair,
+                self.result.provider, self.result.pair, scale=scale,
             )
             self.app.manager.log(f"add {inst.code} {inst.name} {self.result.provider} {self.result.pair}")  # type: ignore[union-attr]
         except Exception as exc:
@@ -558,8 +631,152 @@ class AddDialog(tk.Toplevel):
         self.app.refresh()
         messagebox.showinfo(
             "添加成功",
-            f"品种代码：{inst.code}\n简称：{inst.name}\nK线：{inst.bars} 根\n\n"
-            f"启动通达信后，输入 {inst.code} 回车即可打开 K 线。",
+            f"品种代码：{inst.code}" + chr(10)
+            + f"简称：{inst.name}" + chr(10)
+            + f"K线：{inst.bars} 根" + chr(10)
+            + f"价格放大：{format_scale(scale)}" + chr(10) + chr(10)
+            + f"启动通达信后，输入 {inst.code} 回车即可打开 K 线。" + chr(10)
+            + f"真实价格 = 显示价格 ÷ {scale:g}。",
+            parent=self,
+        )
+        self.destroy()
+
+
+class RescaleDialog(tk.Toplevel):
+    def __init__(self, app: App, code: str):
+        super().__init__(app)
+        self.app = app
+        self.code = code
+        self.title("低价币放大")
+        self.geometry("660x420")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        instruments = {i.code: i for i in app.manager.read_instruments()}  # type: ignore[union-attr]
+        if code not in instruments:
+            messagebox.showerror("错误", f"没有找到品种 {code}", parent=self)
+            self.destroy()
+            return
+        self.inst = instruments[code]
+        self.meta = app.manager.load_meta().get(code, {})  # type: ignore[union-attr]
+        self.old_scale = self.inst.scale
+        if not self.inst.day_path.exists() or self.inst.day_path.stat().st_size % 32 != 0:
+            messagebox.showerror("错误", f"日线文件异常：{self.inst.day_path}", parent=self)
+            self.destroy()
+            return
+        raw = self.inst.day_path.read_bytes()
+        date, o, h, l, c, amt, vol, res = struct.unpack("<IiiiifII", raw[-32:])
+        self.last_date = date
+        self.scaled_close = c / 100
+        self.raw_close = self.scaled_close / (self.old_scale or 1.0)
+        self.auto_scale = 1.0
+        if 0 < self.raw_close < 0.01:
+            self.auto_scale = 10.0 ** max(0, math.ceil(-math.log10(self.raw_close)))
+        self._build()
+
+    def _build(self) -> None:
+        frm = ttk.Frame(self, padding=(16, 14))
+        frm.pack(fill="both", expand=True)
+        nl = chr(10)
+        ttk.Label(
+            frm,
+            text=(
+                "低价币在通达信里会显示成 0.00。这里把价格整体乘一个 10 的幂，"
+                "K线形状和指标不变；成交量不变，成交额同步放大。" + nl
+                + "真实价格 = 通达信显示价格 ÷ 放大倍数。"
+            ),
+            wraplength=620,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        info = (
+            f"代码：{self.inst.code}    简称：{self.inst.name}" + nl
+            + f"当前放大：{format_scale(self.old_scale)}" + nl
+            + f"通达信当前显示：{self.scaled_close:.8g}" + nl
+            + f"真实最新价：{self.raw_close:.8g}"
+        )
+        ttk.Label(frm, text=info, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 10)
+        )
+
+        ttk.Label(frm, text="放大倍数").grid(row=2, column=0, sticky="w", pady=6)
+        self.scale_var = tk.StringVar(value="自动")
+        combo = ttk.Combobox(
+            frm, textvariable=self.scale_var, values=SCALE_CHOICES,
+            width=20, state="readonly",
+        )
+        combo.grid(row=2, column=1, sticky="w", pady=6)
+
+        self.preview_var = tk.StringVar()
+        ttk.Label(
+            frm, textvariable=self.preview_var, justify="left", foreground="#374151"
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 4))
+
+        ttk.Label(
+            frm,
+            text="选更小的倍数会缩小显示价格；最低价不能低于 0.005，否则 K 线会被压平。",
+            foreground="#6b7280",
+            wraplength=620,
+            justify="left",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 10))
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=5, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        ttk.Button(bar, text="应用", command=self.apply).pack(side="left")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="left", padx=8)
+
+        self.scale_var.trace_add("write", lambda *a: self._update_preview())
+        self._update_preview()
+
+    def _new_scale(self) -> float:
+        return scale_from_text(self.scale_var.get(), self.auto_scale)
+
+    def _update_preview(self) -> None:
+        scale = self._new_scale()
+        new_name = make_scaled_name(strip_scale_suffix(self.inst.name), scale)
+        display = self.raw_close * scale
+        nl = chr(10)
+        self.preview_var.set(
+            nl.join([
+                f"改为：{format_scale(scale)}",
+                f"通达信显示最新价：{display:.8g}",
+                f"名称将改为：{new_name}",
+            ])
+        )
+
+    def apply(self) -> None:
+        scale = self._new_scale()
+        if abs(scale - self.old_scale) < 1e-9:
+            messagebox.showinfo("提示", "放大倍数没有变化。", parent=self)
+            return
+        try:
+            self.app.manager.ensure_closed()  # type: ignore[union-attr]
+        except Exception as exc:
+            messagebox.showerror("无法修改", str(exc), parent=self)
+            return
+        new_name = make_scaled_name(strip_scale_suffix(self.inst.name), scale)
+        if not messagebox.askyesno(
+            "确认修改",
+            f"把 {self.code} {self.inst.name} 从 {format_scale(self.old_scale)} "
+            f"改为 {format_scale(scale)}？" + chr(10) + chr(10)
+            + f"名称会改为 {new_name}，日线会重写（先自动备份）。",
+            parent=self,
+        ):
+            return
+        try:
+            inst = self.app.manager.rescale_instrument(self.code, scale)  # type: ignore[union-attr]
+            self.app.manager.log(f"rescale {self.code} {self.old_scale} -> {scale}")  # type: ignore[union-attr]
+        except Exception as exc:
+            messagebox.showerror("修改失败", str(exc), parent=self)
+            return
+        self.app.refresh()
+        messagebox.showinfo(
+            "完成",
+            f"代码：{inst.code}" + chr(10)
+            + f"简称：{inst.name}" + chr(10)
+            + f"当前放大：{format_scale(scale)}" + chr(10)
+            + f"真实价格 = 显示价格 ÷ {scale:g}。",
             parent=self,
         )
         self.destroy()
