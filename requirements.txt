@@ -1,0 +1,2 @@
+# Optional: improves HTTPS root certificates on Windows 7
+certifi>=2023.7.22

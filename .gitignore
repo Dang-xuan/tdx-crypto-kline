@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# runtime state and data
+config.json
+instruments.json
+backup/
+tdx_import/
+logs/
+*.exe
+*.zip

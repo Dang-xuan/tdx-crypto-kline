@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import certifi
+except Exception:  # certifi 可选，打包时会带上
+    certifi = None
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable, Iterable
+
+from models import Bar, FetchResult
+
+
+class ProviderError(Exception):
+    pass
+
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0 Safari/537.36"
+)
+MIN_BARS = 30
+
+
+def normalize_symbol(text: str) -> tuple[str, str]:
+    raw = (text or "").strip().upper().replace(" ", "")
+    if not raw:
+        raise ProviderError("请输入币种，例如 XMR、BTC、ETH/USDT")
+
+    base = ""
+    quote = "AUTO"
+    for sep in ("/", "-", "_"):
+        if sep in raw:
+            parts = [p for p in raw.split(sep) if p]
+            if len(parts) >= 2:
+                base, quote = parts[0], parts[1]
+            break
+
+    if not base:
+        if raw.endswith("USDT"):
+            base, quote = raw[:-4], "USDT"
+        elif raw.endswith("USD"):
+            base, quote = raw[:-3], "USD"
+        else:
+            base = raw
+
+    if quote in ("", "AUTO", "USD", "USDT"):
+        pass
+    else:
+        raise ProviderError(f"暂不支持计价货币 {quote}，请用 USD 或 USDT")
+    if not re.fullmatch(r"[A-Z0-9]{1,12}", base):
+        raise ProviderError(f"币种代码不合法：{base}")
+    return base, quote
+
+
+def _http_json(url: str, timeout: int = 25, proxy: str = "") -> object:
+    handlers = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    ctx = ssl.create_default_context()
+    if certifi is not None:
+        try:
+            ctx.load_verify_locations(certifi.where())
+        except Exception:
+            pass
+    opener = urllib.request.build_opener(*handlers, urllib.request.HTTPSHandler(context=ctx))
+    last_error: Exception | None = None
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": UA,
+                "Accept": "application/json,text/plain,*/*",
+                "Accept-Language": "en-US,en;q=0.8",
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                body = resp.read()
+            return json.loads(body.decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
+            last_error = ProviderError(f"HTTP {exc.code} {detail}".strip())
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 1:
+                time.sleep(2 + attempt * 2)
+                continue
+            raise last_error
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as exc:
+            last_error = ProviderError(f"网络错误：{exc}")
+            if attempt < 1:
+                time.sleep(1 + attempt)
+                continue
+            raise last_error
+        except json.JSONDecodeError as exc:
+            raise ProviderError(f"接口返回的不是 JSON：{exc}")
+    raise last_error or ProviderError("网络请求失败")
+
+
+def _clean_bars(bars: Iterable[Bar]) -> list[Bar]:
+    by_date: dict[dt.date, Bar] = {}
+    for bar in bars:
+        if not all(isinstance(x, (int, float)) for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        if not all(x > 0 for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        high = max(bar.high, bar.open, bar.close, bar.low)
+        low = min(bar.low, bar.open, bar.close, bar.high)
+        amount = bar.amount if bar.amount > 0 else bar.volume * bar.close
+        by_date[bar.date] = Bar(
+            date=bar.date,
+            open=float(bar.open),
+            high=float(high),
+            low=float(low),
+            close=float(bar.close),
+            volume=max(0.0, float(bar.volume)),
+            amount=max(0.0, float(amount)),
+        )
+    return [by_date[d] for d in sorted(by_date)]
+
+
+def _bitfinex(base: str, timeout: int, proxy: str):
+    errors = []
+    for pair in (f"t{base}USD", f"t{base}:USD"):
+        url = (
+            "https://api-pub.bitfinex.com/v2/candles/trade:1D:"
+            + urllib.parse.quote(pair, safe=":")
+            + "/hist?limit=10000&sort=1"
+        )
+        try:
+            data = _http_json(url, timeout=timeout, proxy=proxy)
+        except ProviderError as exc:
+            errors.append(f"{pair}: {exc}")
+            continue
+        if not isinstance(data, list) or len(data) < MIN_BARS:
+            errors.append(f"{pair}: 无数据")
+            continue
+        bars = []
+        for row in data:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            ts, o, c, h, l, v = row[:6]
+            try:
+                d = dt.datetime.fromtimestamp(ts / 1000, tz=dt.timezone.utc).date()
+                bars.append(Bar(d, float(o), float(h), float(l), float(c), float(v), float(v) * float(c)))
+            except (ValueError, TypeError, OverflowError):
+                continue
+        bars = _clean_bars(bars)
+        if len(bars) >= MIN_BARS:
+            return FetchResult("Bitfinex", pair, "USD", bars)
+        errors.append(f"{pair}: 数据不足")
+    raise ProviderError("Bitfinex 无数据（" + "；".join(errors) + "）")
+
+
+def _kraken(base: str, timeout: int, proxy: str):
+    pair = "XBTUSD" if base == "BTC" else f"{base}USD"
+    url = f"https://api.kraken.com/0/public/OHLC?pair={urllib.parse.quote(pair)}&interval=1440"
+    data = _http_json(url, timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        raise ProviderError("Kraken 返回格式异常")
+    if data.get("error"):
+        raise ProviderError("Kraken: " + "; ".join(map(str, data["error"])))
+    result = data.get("result") or {}
+    keys = [k for k in result.keys() if k != "last"]
+    if not keys:
+        raise ProviderError("Kraken 无数据")
+    rows = result[keys[0]]
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 7:
+            continue
+        ts, o, h, l, c, vwap, vol = row[:7]
+        try:
+            d = dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).date()
+            vwap_f = float(vwap) or float(c)
+            vol_f = float(vol)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), vol_f, vwap_f * vol_f))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("Kraken 数据不足")
+    return FetchResult("Kraken", pair, "USD", bars)
+
+
+def _kucoin(base: str, timeout: int, proxy: str):
+    symbol = f"{base}-USDT"
+    now = int(time.time())
+    start = now - 1500 * 86400
+    params = urllib.parse.urlencode(
+        {"type": "1day", "symbol": symbol, "startAt": start, "endAt": now}
+    )
+    url = "https://api.kucoin.com/api/v1/market/candles?" + params
+    data = _http_json(url, timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        raise ProviderError("KuCoin 返回格式异常")
+    if str(data.get("code")) != "200000":
+        raise ProviderError(f"KuCoin: {data.get('msg') or data.get('code')}")
+    rows = data.get("data") or []
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 7:
+            continue
+        ts, o, c, h, l, vol, turnover = row[:7]
+        try:
+            d = dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).date()
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), float(vol), float(turnover)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("KuCoin 数据不足")
+    return FetchResult("KuCoin", symbol, "USDT", bars)
+
+
+def _mexc(base: str, timeout: int, proxy: str):
+    symbol = f"{base}USDT"
+    url = (
+        "https://api.mexc.com/api/v3/klines?"
+        + urllib.parse.urlencode({"symbol": symbol, "interval": "1d", "limit": 1000})
+    )
+    data = _http_json(url, timeout=timeout, proxy=proxy)
+    if not isinstance(data, list):
+        raise ProviderError(f"MEXC: {data}")
+    bars = []
+    for row in data:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        ts, o, h, l, c, vol = row[:6]
+        quote_vol = row[7] if len(row) > 7 else 0
+        try:
+            d = dt.datetime.fromtimestamp(int(ts) / 1000, tz=dt.timezone.utc).date()
+            v = float(vol)
+            a = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), v, a))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("MEXC 数据不足")
+    return FetchResult("MEXC", symbol, "USDT", bars)
+
+
+def fetch_daily(
+    symbol: str,
+    quote: str = "AUTO",
+    timeout: int = 25,
+    proxy: str = "",
+) -> FetchResult:
+    base, embedded_quote = normalize_symbol(symbol)
+    q = (quote or "AUTO").strip().upper()
+    if q not in ("AUTO", "USD", "USDT"):
+        raise ProviderError(f"暂不支持计价货币 {quote}，请用 AUTO、USD 或 USDT")
+    # 币种字符串里写了计价货币（如 XMRUSDT）时以它为准；
+    # 否则使用下拉框的选择，AUTO 表示所有平台都查。
+    if embedded_quote != "AUTO":
+        q = embedded_quote
+
+    candidates: list[tuple[str, Callable[[str, int, str], FetchResult]]] = []
+    if q in ("AUTO", "USD"):
+        candidates += [("Bitfinex", _bitfinex), ("Kraken", _kraken)]
+    if q in ("AUTO", "USDT"):
+        candidates += [("KuCoin", _kucoin), ("MEXC", _mexc)]
+
+    seen: set[str] = set()
+    unique: list[tuple[str, Callable[[str, int, str], FetchResult]]] = []
+    for name, func in candidates:
+        if name not in seen:
+            seen.add(name)
+            unique.append((name, func))
+    if not unique:
+        raise ProviderError("没有可用的数据源")
+
+    # 各家并行查询，单家限时，最后选历史 K 线最多的一家。
+    per_timeout = max(8, min(int(timeout), 15))
+    results: list[FetchResult] = []
+    errors: list[str] = []
+
+    def run(name: str, func: Callable[[str, int, str], FetchResult]):
+        try:
+            res = func(base, per_timeout, proxy)
+            if len(res.bars) >= MIN_BARS:
+                return name, res, ""
+            return name, None, "数据不足"
+        except ProviderError as exc:
+            return name, None, str(exc)
+        except Exception as exc:
+            return name, None, f"{type(exc).__name__}: {exc}"
+
+    with ThreadPoolExecutor(max_workers=len(unique)) as pool:
+        futures = [pool.submit(run, name, func) for name, func in unique]
+        for fut in as_completed(futures):
+            name, res, err = fut.result()
+            if res is not None:
+                results.append(res)
+            else:
+                errors.append(f"{name}: {err}")
+
+    if not results:
+        raise ProviderError(
+            "没有找到 " + base + " 的日线数据。" + chr(10) + chr(10).join(errors[-4:])
+        )
+
+    priority = {"Bitfinex": 0, "KuCoin": 1, "Kraken": 2, "MEXC": 3}
+    # 先比 K 线数量；数量相同，取历史起点更早的；再按平台优先级。
+    results.sort(
+        key=lambda r: (
+            -len(r.bars),
+            r.bars[0].date,
+            priority.get(r.provider, 9),
+        )
+    )
+    return results[0]
