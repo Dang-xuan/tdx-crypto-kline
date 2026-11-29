@@ -102,4 +102,6 @@
 
 ## License
 
-未指定 License。如需商用或分发，请先联系作者。
+[MIT](LICENSE) © 2026 Dang-xuan
+
+MIT 允许免费使用、修改和分发，只需保留版权声明。
