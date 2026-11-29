@@ -15,7 +15,7 @@
 ## 快速开始
 
 1. **完全退出通达信**（不是最小化）
-2. 运行源码或 exe：
+2. 预编译的 Windows exe 见 [Releases](https://github.com/Dang-xuan/tdx-crypto-kline/releases)；也可以运行源码或自行构建 exe：
    ```bat
    python app.py
    ```
