@@ -53,10 +53,15 @@
 
 同时查询以下平台，自动选历史 K 线最多的一家；数量相同取起点更早的：
 
+- **Binance**（USDT，最多约 8000 根，THENA/THE 等）
+- **OKX**（USDT，最多约 400 根）
+- **Bitget**（USDT，最多约 1200 根）
 - **Bitfinex**（USD，历史最长，XMR/BTC/ETH/SOL/XRP/ADA/LTC/DOGE 等）
 - **KuCoin**（USDT，约 1500 根，覆盖币种多）
 - **Kraken**（USD，约 720 根）
 - **MEXC**（USDT，约 1000 根）
+
+THENA 的交易所代码是 **THE**，输入 `THENA` 会自动映射到 `THE`，币安交易对是 `THEUSDT`。
 
 计价货币：
 

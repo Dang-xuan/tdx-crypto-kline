@@ -239,7 +239,7 @@ class App(tk.Tk):
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left")
         ttk.Label(
             bottom,
-            text="日线来源：Bitfinex / KuCoin / Kraken / MEXC（自动选历史最长）    修改前请先关闭通达信",
+            text="数据源：Binance / OKX / Bitget / Bitfinex / KuCoin / Kraken / MEXC（自动选最长）",
             foreground="#6b7280",
         ).pack(side="right")
 
@@ -559,7 +559,7 @@ class AddDialog(tk.Toplevel):
         self.btn_fetch.configure(state="disabled")
         self.btn_add.configure(state="disabled")
         self.progress.start(12)
-        self._set_preview("正在同时查询各平台，自动选历史最长（最长约 30 秒）...")
+        self._set_preview("正在同时查询各平台，自动选历史最长（约 20~40 秒）...")
         threading.Thread(target=self._fetch_worker, args=(text, self.quote_var.get()), daemon=True).start()
 
     def _fetch_worker(self, text: str, quote: str) -> None:
@@ -588,15 +588,18 @@ class AddDialog(tk.Toplevel):
         name_base = base if scale > 1 else (base + (res.quote if res.quote in ("USD", "USDT") else ""))
         self.name_var.set(make_scaled_name(name_base, scale))
         raw = res.bars[-1].close
-        text = (chr(10)).join([
+        lines = [
             f"数据源：{res.provider}    {res.pair}    计价：{res.quote}（已自动选历史最长）",
             f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
             f"原始最新价：{raw:.8g}",
             f"价格放大：{format_scale(scale)}    →    显示最新价：{raw * scale:.6g}",
             f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
             "成交量不变，成交额同步放大；K线形状和指标不变。",
-        ])
-        self._set_preview(text)
+        ]
+        original = self.symbol_var.get().strip().upper()
+        if original.startswith("THENA"):
+            lines.append("提示：THENA 的交易所代码是 THE，币安交易对是 THEUSDT。")
+        self._set_preview((chr(10)).join(lines))
 
     def _fetch_error(self, exc: Exception) -> None:
         self.busy = False

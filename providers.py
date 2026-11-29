@@ -31,6 +31,11 @@ UA = (
 )
 MIN_BARS = 30
 
+# 用户常输入项目名，交易所用的是代币代码
+SYMBOL_ALIASES = {
+    "THENA": "THE",
+}
+
 
 def normalize_symbol(text: str) -> tuple[str, str]:
     raw = (text or "").strip().upper().replace(" ", "")
@@ -58,6 +63,7 @@ def normalize_symbol(text: str) -> tuple[str, str]:
         pass
     else:
         raise ProviderError(f"暂不支持计价货币 {quote}，请用 USD 或 USDT")
+    base = SYMBOL_ALIASES.get(base, base)
     if not re.fullmatch(r"[A-Z0-9]{1,12}", base):
         raise ProviderError(f"币种代码不合法：{base}")
     return base, quote
@@ -254,6 +260,158 @@ def _mexc(base: str, timeout: int, proxy: str):
     return FetchResult("MEXC", symbol, "USDT", bars)
 
 
+def _binance(base: str, timeout: int, proxy: str):
+    symbol = f"{base}USDT"
+    endpoints = ["https://data-api.binance.vision", "https://api.binance.com"]
+    errors = []
+    rows = []
+    for endpoint in endpoints:
+        rows = []
+        start = 0
+        try:
+            for page in range(8):
+                url = (
+                    f"{endpoint}/api/v3/klines?symbol={symbol}&interval=1d"
+                    f"&limit=1000&startTime={start}"
+                )
+                data = _http_json(url, timeout=timeout, proxy=proxy)
+                if not isinstance(data, list):
+                    raise ProviderError("返回格式异常")
+                if not data:
+                    break
+                rows.extend(data)
+                if len(data) < 1000:
+                    break
+                last_open = int(data[-1][0])
+                if last_open <= start:
+                    break
+                start = last_open + 86400000
+                time.sleep(0.15)
+            if len(rows) >= MIN_BARS:
+                break
+        except ProviderError as exc:
+            errors.append(f"{endpoint}: {exc}")
+            rows = []
+            continue
+    if not rows:
+        raise ProviderError("Binance 无数据（" + "；".join(errors) + "）")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, v = row[:6]
+            quote_vol = row[7] if len(row) > 7 else 0
+            d = dt.datetime.fromtimestamp(int(ts) / 1000, tz=dt.timezone.utc).date()
+            vol = float(v)
+            amount = float(quote_vol) if quote_vol else vol * float(c)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), vol, amount))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("Binance 数据不足")
+    return FetchResult("Binance", symbol, "USDT", bars)
+
+
+def _okx(base: str, timeout: int, proxy: str):
+    inst = f"{base}-USDT"
+    rows = []
+    after = ""
+    prev_oldest = None
+    req_timeout = min(timeout, 10)
+    for page in range(4):
+        url = (
+            "https://www.okx.com/api/v5/market/history-candles"
+            f"?instId={inst}&bar=1D&limit=100"
+        )
+        if after:
+            url += f"&after={after}"
+        data = _http_json(url, timeout=req_timeout, proxy=proxy)
+        if not isinstance(data, dict):
+            raise ProviderError("OKX 返回格式异常")
+        if str(data.get("code")) != "0":
+            raise ProviderError(f"OKX: {data.get('msg') or data.get('code')}")
+        batch = data.get("data") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        oldest = int(batch[-1][0])
+        if len(batch) < 100:
+            break
+        if prev_oldest is not None and oldest >= prev_oldest:
+            break
+        prev_oldest = oldest
+        after = oldest
+        time.sleep(0.08)
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, vol = row[:6]
+            quote_vol = row[7] if len(row) > 7 else 0
+            d = dt.datetime.fromtimestamp(int(ts) / 1000, tz=dt.timezone.utc).date()
+            v = float(vol)
+            amount = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), v, amount))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("OKX 数据不足")
+    return FetchResult("OKX", inst, "USDT", bars)
+
+
+def _bitget(base: str, timeout: int, proxy: str):
+    symbol = f"{base}USDT"
+    rows = []
+    end = ""
+    prev_oldest = None
+    req_timeout = min(timeout, 10)
+    for page in range(4):
+        url = (
+            "https://api.bitget.com/api/v2/spot/market/candles"
+            f"?symbol={symbol}&granularity=1day&limit=300"
+        )
+        if end:
+            url += f"&endTime={end}"
+        data = _http_json(url, timeout=req_timeout, proxy=proxy)
+        if not isinstance(data, dict):
+            raise ProviderError("Bitget 返回格式异常")
+        if str(data.get("code")) != "00000":
+            raise ProviderError(f"Bitget: {data.get('msg') or data.get('code')}")
+        batch = data.get("data") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        oldest = int(batch[0][0])
+        if len(batch) < 300:
+            break
+        if prev_oldest is not None and oldest >= prev_oldest:
+            break
+        prev_oldest = oldest
+        end = oldest - 1
+        time.sleep(0.08)
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, vol = row[:6]
+            quote_vol = row[6] if len(row) > 6 else 0
+            d = dt.datetime.fromtimestamp(int(ts) / 1000, tz=dt.timezone.utc).date()
+            v = float(vol)
+            amount = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), v, amount))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("Bitget 数据不足")
+    return FetchResult("Bitget", symbol, "USDT", bars)
+
+
 def fetch_daily(
     symbol: str,
     quote: str = "AUTO",
@@ -273,7 +431,13 @@ def fetch_daily(
     if q in ("AUTO", "USD"):
         candidates += [("Bitfinex", _bitfinex), ("Kraken", _kraken)]
     if q in ("AUTO", "USDT"):
-        candidates += [("KuCoin", _kucoin), ("MEXC", _mexc)]
+        candidates += [
+            ("Binance", _binance),
+            ("OKX", _okx),
+            ("Bitget", _bitget),
+            ("KuCoin", _kucoin),
+            ("MEXC", _mexc),
+        ]
 
     seen: set[str] = set()
     unique: list[tuple[str, Callable[[str, int, str], FetchResult]]] = []
@@ -314,7 +478,15 @@ def fetch_daily(
             "没有找到 " + base + " 的日线数据。" + chr(10) + chr(10).join(errors[-4:])
         )
 
-    priority = {"Bitfinex": 0, "KuCoin": 1, "Kraken": 2, "MEXC": 3}
+    priority = {
+        "Binance": 0,
+        "OKX": 1,
+        "Bitget": 2,
+        "Bitfinex": 3,
+        "KuCoin": 4,
+        "Kraken": 5,
+        "MEXC": 6,
+    }
     # 先比 K 线数量；数量相同，取历史起点更早的；再按平台优先级。
     results.sort(
         key=lambda r: (
