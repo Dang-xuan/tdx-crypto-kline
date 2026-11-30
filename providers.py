@@ -116,6 +116,96 @@ def _http_json(url: str, timeout: int = 25, proxy: str = "") -> object:
     raise last_error or ProviderError("网络请求失败")
 
 
+JP_ALIASES = {
+    "N225": "^N225",
+    "NIKKEI": "^N225",
+    "NIKKEI225": "^N225",
+}
+
+
+def is_jp_symbol(text: str) -> bool:
+    s = (text or "").strip().upper().replace(" ", "")
+    if s in JP_ALIASES or s.startswith("^"):
+        return True
+    if re.fullmatch(r"\d{4}", s):
+        return True
+    if re.fullmatch(r"[0-9A-Z]{4}\.T", s):
+        return True
+    return False
+
+
+def normalize_jp_symbol(text: str) -> str:
+    s = (text or "").strip().upper().replace(" ", "")
+    s = JP_ALIASES.get(s, s)
+    if s.startswith("^"):
+        return s
+    if re.fullmatch(r"[0-9A-Z]{4}", s):
+        return s + ".T"
+    if re.fullmatch(r"[0-9A-Z]{4}\.T", s):
+        return s
+    raise ProviderError("日股代码格式：4 位代码（7203 / 7203.T），指数用 ^N225")
+
+
+def fetch_jp_daily(text: str, timeout: int = 25, proxy: str = "") -> FetchResult:
+    symbol = normalize_jp_symbol(text)
+    now = int(time.time()) + 86400
+    encoded = urllib.parse.quote(symbol)
+    errors = []
+    data = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v8/finance/chart/{encoded}"
+            f"?period1=0&period2={now}&interval=1d&events=div%2Csplits"
+        )
+        try:
+            data = _http_json(url, timeout=timeout, proxy=proxy)
+            break
+        except ProviderError as exc:
+            errors.append(f"{host}: {exc}")
+            data = None
+    if data is None:
+        raise ProviderError("Yahoo Finance 无数据（" + "；".join(errors) + "）")
+    chart = data.get("chart") or {}
+    if chart.get("error"):
+        err = chart["error"]
+        raise ProviderError(f"Yahoo Finance: {err.get('description') or err.get('code')}")
+    results = chart.get("result") or []
+    if not results:
+        raise ProviderError("Yahoo Finance 没有返回结果")
+    result = results[0]
+    ts = result.get("timestamp") or []
+    indicators = result.get("indicators") or {}
+    quotes = indicators.get("quote") or [{}]
+    q = quotes[0] if quotes else {}
+    opens = q.get("open") or []
+    highs = q.get("high") or []
+    lows = q.get("low") or []
+    closes = q.get("close") or []
+    volumes = q.get("volume") or []
+    bars = []
+    for i, stamp in enumerate(ts):
+        try:
+            o = opens[i]
+            h = highs[i]
+            l = lows[i]
+            c = closes[i]
+        except IndexError:
+            continue
+        if None in (o, h, l, c):
+            continue
+        try:
+            d = dt.datetime.fromtimestamp(int(stamp), tz=dt.timezone.utc).date()
+            v = volumes[i] if i < len(volumes) and volumes[i] is not None else 0
+            v = float(v)
+            bars.append(Bar(d, float(o), float(h), float(l), float(c), v, v * float(c)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    bars = _clean_bars(bars)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("Yahoo Finance 日股数据不足")
+    return FetchResult("Yahoo Finance", symbol, "JPY", bars)
+
+
 def _clean_bars(bars: Iterable[Bar]) -> list[Bar]:
     by_date: dict[dt.date, Bar] = {}
     for bar in bars:

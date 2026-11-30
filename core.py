@@ -306,6 +306,7 @@ class TdxExternalManager:
         provider: str,
         pair: str,
         scale: float = 1.0,
+        market: str = "crypto",
     ) -> Instrument:
         self.validate()
         self.ensure_closed()
@@ -340,6 +341,7 @@ class TdxExternalManager:
                 "provider": provider,
                 "pair": pair,
                 "scale": scale,
+                "market": market,
                 "updated": dt.datetime.now().isoformat(timespec="seconds"),
             },
         )

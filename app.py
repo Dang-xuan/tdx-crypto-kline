@@ -23,9 +23,9 @@ from core import (
     strip_scale_suffix,
     suggest_scale,
 )
-from providers import ProviderError, fetch_daily, normalize_symbol
+from providers import ProviderError, fetch_daily, fetch_jp_daily, is_jp_symbol, normalize_jp_symbol, normalize_symbol
 
-APP_TITLE = "通达信加密行情工具"
+APP_TITLE = "通达信行情工具"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -239,7 +239,7 @@ class App(tk.Tk):
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left")
         ttk.Label(
             bottom,
-            text="数据源：Binance / OKX / Bitget / Bitfinex / KuCoin / Kraken / MEXC（自动选最长）",
+            text="数据源：Binance/OKX/Bitget/Bitfinex/KuCoin/Kraken/MEXC + Yahoo 日股（自动选最长）",
             foreground="#6b7280",
         ).pack(side="right")
 
@@ -381,22 +381,30 @@ class App(tk.Tk):
         values = self.tree.item(code, "values")
         name = values[1]
         meta = self.manager.load_meta().get(code, {})
-        base = meta.get("base") or infer_base_quote(name)[0]
-        quote = meta.get("quote") or infer_base_quote(name)[1]
-        if quote == "AUTO":
-            quote = "AUTO"
-        if not messagebox.askyesno(
-            "确认更新",
-            f"更新 {code} {name} 的日线数据？\n数据源会自动选择 {base} 的最长历史。",
-            parent=self,
-        ):
+        market = meta.get("market", "crypto")
+        if market == "jp":
+            base = meta.get("base") or normalize_jp_symbol(name)
+            quote = "JPY"
+            prompt = f"从 Yahoo Finance 更新 {base} 的日股日线？"
+        else:
+            base = meta.get("base") or infer_base_quote(name)[0]
+            quote = meta.get("quote") or infer_base_quote(name)[1]
+            prompt = f"更新 {code} {name} 的日线数据？数据源会自动选择 {base} 的最长历史。"
+        if not messagebox.askyesno("确认更新", prompt, parent=self):
             return
         self.set_busy(True, f"正在获取 {base} 日线...")
-        threading.Thread(target=self._update_worker, args=(code, base, quote), daemon=True).start()
+        threading.Thread(
+            target=self._update_worker,
+            args=(code, base, quote, market),
+            daemon=True,
+        ).start()
 
-    def _update_worker(self, code: str, base: str, quote: str) -> None:
+    def _update_worker(self, code: str, base: str, quote: str, market: str) -> None:
         try:
-            res = fetch_daily(base, quote, proxy=self.cfg.get("proxy", ""))
+            if market == "jp":
+                res = fetch_jp_daily(base, proxy=self.cfg.get("proxy", ""))
+            else:
+                res = fetch_daily(base, quote, proxy=self.cfg.get("proxy", ""))
             self.manager.update_instrument(code, res.bars)  # type: ignore[union-attr]
             meta = self.manager.load_meta()  # type: ignore[union-attr]
             info = meta.get(code, {})
@@ -405,6 +413,7 @@ class App(tk.Tk):
                 "quote": res.quote,
                 "provider": res.provider,
                 "pair": res.pair,
+                "market": market,
                 "updated": dt.datetime.now().isoformat(timespec="seconds"),
             })
             meta[code] = info
@@ -470,7 +479,7 @@ class AddDialog(tk.Toplevel):
     def __init__(self, app: App):
         super().__init__(app)
         self.app = app
-        self.title("添加加密货币")
+        self.title("添加品种")
         self.geometry("640x480")
         self.resizable(False, False)
         self.transient(app)
@@ -478,6 +487,7 @@ class AddDialog(tk.Toplevel):
         self.result = None
         self.busy = False
         self.auto_scale = 1.0
+        self.market = "crypto"
         self._build()
 
     def _build(self) -> None:
@@ -490,9 +500,9 @@ class AddDialog(tk.Toplevel):
         e = ttk.Entry(frm, textvariable=self.symbol_var, width=28)
         e.grid(row=0, column=1, sticky="w", **pad)
         e.focus_set()
-        ttk.Label(frm, text="例如 XMR、BTC、ETH/USDT").grid(row=0, column=2, sticky="w", **pad)
+        ttk.Label(frm, text="例如 XMR、BTC；日股 7203 / ^N225").grid(row=0, column=2, sticky="w", **pad)
 
-        ttk.Label(frm, text="计价货币").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(frm, text="计价货币（日股忽略）").grid(row=1, column=0, sticky="w", **pad)
         self.quote_var = tk.StringVar(value="AUTO")
         ttk.Combobox(
             frm, textvariable=self.quote_var, values=["AUTO", "USD", "USDT"],
@@ -553,18 +563,30 @@ class AddDialog(tk.Toplevel):
             return
         text = self.symbol_var.get().strip()
         if not text:
-            messagebox.showwarning("提示", "请输入币种代码，例如 XMR。", parent=self)
+            messagebox.showwarning("提示", "请输入代码，例如 XMR 或日股 7203。", parent=self)
             return
+        is_jp = is_jp_symbol(text)
+        self.market = "jp" if is_jp else "crypto"
         self.busy = True
         self.btn_fetch.configure(state="disabled")
         self.btn_add.configure(state="disabled")
         self.progress.start(12)
-        self._set_preview("正在同时查询各平台，自动选历史最长（约 20~40 秒）...")
-        threading.Thread(target=self._fetch_worker, args=(text, self.quote_var.get()), daemon=True).start()
+        if is_jp:
+            self._set_preview("正在查询 Yahoo Finance 日股日线...")
+        else:
+            self._set_preview("正在同时查询各平台，自动选历史最长（约 20~40 秒）...")
+        threading.Thread(
+            target=self._fetch_worker,
+            args=(text, self.quote_var.get(), is_jp),
+            daemon=True,
+        ).start()
 
-    def _fetch_worker(self, text: str, quote: str) -> None:
+    def _fetch_worker(self, text: str, quote: str, is_jp: bool) -> None:
         try:
-            res = fetch_daily(text, quote, proxy=self.app.cfg.get("proxy", ""))
+            if is_jp:
+                res = fetch_jp_daily(text, proxy=self.app.cfg.get("proxy", ""))
+            else:
+                res = fetch_daily(text, quote, proxy=self.app.cfg.get("proxy", ""))
             self.after(0, lambda: self._fetch_done(res))
         except Exception as exc:
             self.after(0, lambda e=exc: self._fetch_error(e))
@@ -574,6 +596,7 @@ class AddDialog(tk.Toplevel):
         self.progress.stop()
         self.btn_fetch.configure(state="normal")
         self.result = res
+        self.market = "jp" if res.quote == "JPY" else "crypto"
         self.auto_scale = suggest_scale(res.bars)
         self.scale_var.set("自动")
         self._apply_scale_preview()
@@ -584,21 +607,34 @@ class AddDialog(tk.Toplevel):
             return
         res = self.result
         scale = scale_from_text(self.scale_var.get(), self.auto_scale)
-        base, _ = normalize_symbol(self.symbol_var.get())
-        name_base = base if scale > 1 else (base + (res.quote if res.quote in ("USD", "USDT") else ""))
-        self.name_var.set(make_scaled_name(name_base, scale))
         raw = res.bars[-1].close
-        lines = [
-            f"数据源：{res.provider}    {res.pair}    计价：{res.quote}（已自动选历史最长）",
-            f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
-            f"原始最新价：{raw:.8g}",
-            f"价格放大：{format_scale(scale)}    →    显示最新价：{raw * scale:.6g}",
-            f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
-            "成交量不变，成交额同步放大；K线形状和指标不变。",
-        ]
-        original = self.symbol_var.get().strip().upper()
-        if original.startswith("THENA"):
-            lines.append("提示：THENA 的交易所代码是 THE，币安交易对是 THEUSDT。")
+        if res.quote == "JPY":
+            symbol = normalize_jp_symbol(self.symbol_var.get())
+            base = symbol.replace(".T", "").replace("^", "")
+            self.name_var.set(make_scaled_name(base, scale))
+            lines = [
+                f"市场：日股    Yahoo Finance    {res.pair}",
+                f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
+                f"最新收盘：{raw:.4f} JPY",
+                f"价格放大：{format_scale(scale)}    →    显示价格：{raw * scale:.4f}",
+                f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
+                "日线为拆股调整后的价格；成交量单位股。",
+            ]
+        else:
+            base, _ = normalize_symbol(self.symbol_var.get())
+            name_base = base if scale > 1 else (base + (res.quote if res.quote in ("USD", "USDT") else ""))
+            self.name_var.set(make_scaled_name(name_base, scale))
+            lines = [
+                f"数据源：{res.provider}    {res.pair}    计价：{res.quote}（已自动选历史最长）",
+                f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
+                f"原始最新价：{raw:.8g}",
+                f"价格放大：{format_scale(scale)}    →    显示最新价：{raw * scale:.6g}",
+                f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
+                "成交量不变，成交额同步放大；K线形状和指标不变。",
+            ]
+            original = self.symbol_var.get().strip().upper()
+            if original.startswith("THENA"):
+                lines.append("提示：THENA 的交易所代码是 THE，币安交易对是 THEUSDT。")
         self._set_preview((chr(10)).join(lines))
 
     def _fetch_error(self, exc: Exception) -> None:
@@ -615,7 +651,12 @@ class AddDialog(tk.Toplevel):
         if not name:
             messagebox.showwarning("提示", "请填写品种简称。", parent=self)
             return
-        base, _ = normalize_symbol(self.symbol_var.get())
+        if self.result.quote == "JPY":
+            base = normalize_jp_symbol(self.symbol_var.get())
+            market = "jp"
+        else:
+            base, _ = normalize_symbol(self.symbol_var.get())
+            market = "crypto"
         scale = scale_from_text(self.scale_var.get(), self.auto_scale)
         try:
             self.app.manager.ensure_closed()  # type: ignore[union-attr]
@@ -625,7 +666,7 @@ class AddDialog(tk.Toplevel):
         try:
             inst = self.app.manager.add_instrument(  # type: ignore[union-attr]
                 name, self.result.bars, base, self.result.quote,
-                self.result.provider, self.result.pair, scale=scale,
+                self.result.provider, self.result.pair, scale=scale, market=market,
             )
             self.app.manager.log(f"add {inst.code} {inst.name} {self.result.provider} {self.result.pair}")  # type: ignore[union-attr]
         except Exception as exc:
