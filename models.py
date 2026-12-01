@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -14,6 +14,7 @@ class Bar:
     close: float
     volume: float
     amount: float = 0.0
+    ts: datetime | None = None
 
 
 @dataclass

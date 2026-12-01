@@ -21,6 +21,7 @@ class TdxError(Exception):
 EXT_PREFIX = "397"
 RECORD_SIZE = 320
 DAY_SIZE = 32
+LC5_SIZE = 32
 NAME_OFFSET = 7
 NAME_MAX = 8
 DATE_FORMAT_OFFSET = 0x10
@@ -115,6 +116,7 @@ def scale_bars(bars: list[Bar], scale: float) -> list[Bar]:
             close=b.close * scale,
             volume=b.volume,
             amount=b.amount * scale,
+            ts=b.ts,
         )
         for b in bars
     ]
@@ -145,6 +147,7 @@ class TdxExternalManager:
         self.ext_file = self.lc_dir / "lcext.lei"
         self.idx_file = self.lc_dir / "lcidx.lii"
         self.day_dir = self.tdx_root / "vipdoc" / "sz" / "lday"
+        self.fz_dir = self.tdx_root / "vipdoc" / "sz" / "fzline"
         self.txt_dir = self.data_root / "tdx_import"
         self.backup_root = self.data_root / "backup"
         self.log_dir = self.data_root / "logs"
@@ -413,6 +416,22 @@ class TdxExternalManager:
             raise TdxError("放大倍数太小，最低价仍低于 0.005，K 线会被压平。请选更大的倍数。")
         self.backup(f"rescale_{code}_{inst.name}")
         _atomic_write(inst.day_path, b"".join(chunks))
+        lc5 = self.lc5_path(code)
+        if lc5.exists() and lc5.stat().st_size % LC5_SIZE == 0:
+            raw5 = lc5.read_bytes()
+            chunks5 = []
+            for off in range(0, len(raw5), LC5_SIZE):
+                dcode, minute, o5, h5, l5, c5, amt5, vol5, res5 = struct.unpack(
+                    "<HHfffffII", raw5[off : off + LC5_SIZE]
+                )
+                chunks5.append(
+                    struct.pack(
+                        "<HHfffffII", dcode, minute,
+                        o5 * ratio, h5 * ratio, l5 * ratio, c5 * ratio,
+                        amt5 * ratio, vol5, res5,
+                    )
+                )
+            _atomic_write(lc5, b"".join(chunks5))
         self.rewrite_record_name(code, new_name)
         new_txt = self.txt_dir / f"{new_name}.txt"
         self.write_txt_from_day(new_txt, inst.day_path)
@@ -484,6 +503,9 @@ class TdxExternalManager:
         _atomic_write(self.ext_file, b"".join(kept))
         if inst.day_path.exists():
             inst.day_path.unlink()
+        lc5 = self.lc5_path(code)
+        if lc5.exists():
+            lc5.unlink()
         meta = self.load_meta()
         meta.pop(code, None)
         self.save_meta(meta)
@@ -525,6 +547,84 @@ class TdxExternalManager:
             os.fsync(f.fileno())
         os.replace(tmp, path)
 
+    # ---------- 5 分钟线 ----------
+
+    def lc5_path(self, code: str) -> Path:
+        return self.fz_dir / f"sz{code}.lc5"
+
+    @staticmethod
+    def _lc5_stamp(rec: bytes) -> str:
+        d, t = struct.unpack_from("<HH", rec)
+        year = d // 2048 + 2004
+        month = (d % 2048) // 100
+        day = (d % 2048) % 100
+        return f"{year:04d}-{month:02d}-{day:02d} {t // 60:02d}:{t % 60:02d}"
+
+    def lc5_info(self, code: str) -> dict:
+        path = self.lc5_path(code)
+        if not path.exists():
+            return {"bars": 0, "first": "", "last": "", "size": 0}
+        size = path.stat().st_size
+        if size < LC5_SIZE or size % LC5_SIZE:
+            return {"bars": size // LC5_SIZE, "first": "", "last": "", "size": size}
+        with open(path, "rb") as f:
+            first = self._lc5_stamp(f.read(LC5_SIZE))
+            f.seek(-LC5_SIZE, os.SEEK_END)
+            last = self._lc5_stamp(f.read(LC5_SIZE))
+        return {"bars": size // LC5_SIZE, "first": first, "last": last, "size": size}
+
+    def write_lc5(self, path: Path, bars: list[Bar]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as f:
+            for bar in sorted(
+                bars, key=lambda b: b.ts or dt.datetime.combine(b.date, dt.time())
+            ):
+                ts = bar.ts or dt.datetime.combine(bar.date, dt.time())
+                if ts.year < 2004:
+                    raise TdxError("5分钟线日期早于 2004 年，通达信不支持。")
+                date_code = (ts.year - 2004) * 2048 + ts.month * 100 + ts.day
+                minute = ts.hour * 60 + ts.minute
+                volume = int(max(0, min(round(bar.volume), 0xFFFFFFFF)))
+                amount = float(bar.amount if bar.amount > 0 else bar.volume * bar.close)
+                f.write(
+                    struct.pack(
+                        "<HHfffffII", date_code, minute,
+                        float(bar.open), float(bar.high), float(bar.low), float(bar.close),
+                        amount, volume, 0,
+                    )
+                )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def write_5m(
+        self, code: str, bars: list[Bar], provider: str = "", pair: str = "", days: int = 0
+    ) -> dict:
+        self.validate()
+        self.ensure_closed()
+        instruments = {i.code: i for i in self.read_instruments()}
+        if code not in instruments:
+            raise TdxError(f"没有找到品种 {code}")
+        inst = instruments[code]
+        if not bars:
+            raise TdxError("5分钟数据为空。")
+        meta = self.load_meta()
+        info = meta.get(code, {})
+        scale = float(info.get("scale") or parse_scale_suffix(inst.name) or 1.0)
+        self.backup(f"m5_{code}_{inst.name}")
+        self.write_lc5(self.lc5_path(code), scale_bars(bars, scale))
+        info.update({
+            "m5_updated": dt.datetime.now().isoformat(timespec="seconds"),
+            "m5_provider": provider,
+            "m5_pair": pair,
+            "m5_days": days,
+            "m5_bars": len(bars),
+        })
+        meta[code] = info
+        self.save_meta(meta)
+        return self.lc5_info(code)
+
     def write_txt(self, path: Path, bars: list[Bar]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -551,11 +651,18 @@ class TdxExternalManager:
         for p in sorted(self.day_dir.glob("sz397*.day")):
             shutil.copy2(p, dest / p.name)
             codes.append(p.stem.replace("sz", ""))
+        fz_dir = getattr(self, "fz_dir", None)
+        m5_codes = []
+        if fz_dir and fz_dir.exists():
+            for p in sorted(fz_dir.glob("sz397*.lc5")):
+                shutil.copy2(p, dest / p.name)
+                m5_codes.append(p.stem.replace("sz", ""))
         meta = {
             "time": dt.datetime.now().isoformat(timespec="seconds"),
             "action": action,
             "tdx_root": str(self.tdx_root),
             "codes": codes,
+            "m5_codes": m5_codes,
         }
         (dest / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -589,7 +696,7 @@ class TdxExternalManager:
             when = meta.get("time") or dt.datetime.fromtimestamp(
                 p.stat().st_mtime
             ).isoformat(timespec="seconds")
-            files = sorted(x.name for x in p.glob("sz397*.day"))
+            files = sorted(x.name for x in p.glob("sz397*.*"))
             result.append(
                 {
                     "path": p,
@@ -615,6 +722,13 @@ class TdxExternalManager:
         for p in backup_dir.glob("sz397*.day"):
             shutil.copy2(p, self.day_dir / p.name)
             count += 1
+        fz_dir = getattr(self, "fz_dir", None)
+        if fz_dir:
+            fz_dir.mkdir(parents=True, exist_ok=True)
+            for p in fz_dir.glob("sz397*.lc5"):
+                p.unlink()
+            for p in backup_dir.glob("sz397*.lc5"):
+                shutil.copy2(p, fz_dir / p.name)
         src_ext = backup_dir / "lcext.lei"
         if src_ext.exists():
             _atomic_write(self.ext_file, src_ext.read_bytes())

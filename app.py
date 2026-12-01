@@ -23,9 +23,17 @@ from core import (
     strip_scale_suffix,
     suggest_scale,
 )
-from providers import ProviderError, fetch_daily, fetch_jp_daily, is_jp_symbol, normalize_jp_symbol, normalize_symbol
+from providers import (
+    ProviderError,
+    fetch_daily,
+    fetch_jp_daily,
+    fetch_klines,
+    is_jp_symbol,
+    normalize_jp_symbol,
+    normalize_symbol,
+)
 
-APP_TITLE = "通达信行情工具"
+APP_TITLE = "通达信行情工具 v1.4.0"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -202,27 +210,29 @@ class App(tk.Tk):
         self.btn_add = ttk.Button(bar, text="添加品种", command=self.on_add)
         self.btn_update = ttk.Button(bar, text="更新选中", command=self.on_update)
         self.btn_rescale = ttk.Button(bar, text="低价币放大", command=self.on_rescale)
+        self.btn_minute = ttk.Button(bar, text="写入5分钟线", command=self.on_minute)
         self.btn_delete = ttk.Button(bar, text="删除选中", command=self.on_delete)
         self.btn_restore = ttk.Button(bar, text="还原备份", command=self.on_restore)
         self.btn_refresh = ttk.Button(bar, text="刷新列表", command=self.refresh)
         self.btn_open = ttk.Button(bar, text="打开数据目录", command=self.on_open_data)
-        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_delete,
-                  self.btn_restore, self.btn_refresh, self.btn_open):
+        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_minute,
+                  self.btn_delete, self.btn_restore, self.btn_refresh, self.btn_open):
             b.pack(side="left", padx=(0, 8))
 
         box = ttk.Frame(self, padding=(14, 0, 14, 0))
         box.pack(fill="both", expand=True)
-        columns = ("code", "name", "provider", "scale", "bars", "first", "last", "size")
+        columns = ("code", "name", "provider", "scale", "bars", "m5", "first", "last", "size")
         self.tree = ttk.Treeview(box, columns=columns, show="headings", selectmode="browse")
         headings = {
-            "code": ("代码", 90),
-            "name": ("简称", 130),
-            "provider": ("数据源", 110),
-            "scale": ("价格放大", 110),
-            "bars": ("K线数", 90),
-            "first": ("起始", 110),
-            "last": ("最新", 110),
-            "size": ("文件", 100),
+            "code": ("代码", 80),
+            "name": ("简称", 120),
+            "provider": ("数据源", 105),
+            "scale": ("价格放大", 100),
+            "bars": ("日线", 80),
+            "m5": ("5分钟", 80),
+            "first": ("起始", 105),
+            "last": ("最新", 105),
+            "size": ("日线文件", 90),
         }
         for col, (text, width) in headings.items():
             self.tree.heading(col, text=text)
@@ -239,7 +249,7 @@ class App(tk.Tk):
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left")
         ttk.Label(
             bottom,
-            text="数据源：Binance/OKX/Bitget/Bitfinex/KuCoin/Kraken/MEXC + Yahoo 日股（自动选最长）",
+            text="日线：Binance/OKX/Bitget/Bitfinex/KuCoin/Kraken/MEXC + Yahoo 日股；5分钟：Binance/Bitget/MEXC/KuCoin/OKX",
             foreground="#6b7280",
         ).pack(side="right")
 
@@ -252,8 +262,8 @@ class App(tk.Tk):
     def set_busy(self, busy: bool, text: str = "") -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_delete,
-                  self.btn_restore, self.btn_refresh):
+        for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_minute,
+                  self.btn_delete, self.btn_restore, self.btn_refresh):
             b.configure(state=state)
         if text:
             self.set_status(text)
@@ -277,6 +287,8 @@ class App(tk.Tk):
         for inst in instruments:
             info = meta.get(inst.code, {})
             provider = info.get("provider", "")
+            m5 = self.manager.lc5_info(inst.code)
+            m5_text = f"{m5['bars']:,} 根" if m5["bars"] else "—"
             self.tree.insert(
                 "",
                 "end",
@@ -287,6 +299,7 @@ class App(tk.Tk):
                     provider,
                     format_scale(inst.scale),
                     inst.bars,
+                    m5_text,
                     inst.first_date,
                     inst.last_date,
                     fmt_size(inst.size),
@@ -322,8 +335,9 @@ class App(tk.Tk):
             + f"简称：{values[1]}" + chr(10)
             + f"数据源：{values[2] or '未知'}" + chr(10)
             + f"价格放大：{values[3]}" + chr(10)
-            + f"K线：{values[4]} 根" + chr(10)
-            + f"区间：{values[5]} ~ {values[6]}" + chr(10)
+            + f"日线：{values[4]} 根" + chr(10)
+            + f"5分钟线：{values[5]}" + chr(10)
+            + f"日线区间：{values[6]} ~ {values[7]}" + chr(10)
             + f"在通达信中输入 {values[0]} 即可打开。" + chr(10)
             + f"真实价格 = 通达信显示价格 ÷ 放大倍数。",
             parent=self,
@@ -357,6 +371,15 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "请先在列表中选择一个品种。", parent=self)
             return
         RescaleDialog(self, code)
+
+    def on_minute(self) -> None:
+        if self.busy or not self.manager:
+            return
+        code = self.selected_code()
+        if not code:
+            messagebox.showinfo("提示", "请先在列表中选择一个品种。", parent=self)
+            return
+        MinuteDialog(self, code)
 
     def on_add(self) -> None:
         if self.busy:
@@ -673,17 +696,177 @@ class AddDialog(tk.Toplevel):
             messagebox.showerror("添加失败", str(exc), parent=self)
             return
         self.app.refresh()
-        messagebox.showinfo(
-            "添加成功",
+        want5m = False
+        summary = (
             f"品种代码：{inst.code}" + chr(10)
             + f"简称：{inst.name}" + chr(10)
             + f"K线：{inst.bars} 根" + chr(10)
             + f"价格放大：{format_scale(scale)}" + chr(10) + chr(10)
             + f"启动通达信后，输入 {inst.code} 回车即可打开 K 线。" + chr(10)
-            + f"真实价格 = 显示价格 ÷ {scale:g}。",
-            parent=self,
+            + f"真实价格 = 显示价格 ÷ {scale:g}。"
+        )
+        if self.result.quote != "JPY":
+            want5m = messagebox.askyesno(
+                "添加成功",
+                summary + chr(10) + chr(10)
+                + "要现在写入近 30 天的 5 分钟线吗？" + chr(10)
+                + "（写入后 5/15/30/60 分钟周期都能看）",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo("添加成功", summary, parent=self)
+        self.destroy()
+        if want5m:
+            self.app.after(80, lambda: MinuteDialog(self.app, inst.code))
+
+
+class MinuteDialog(tk.Toplevel):
+    def __init__(self, app: App, code: str):
+        super().__init__(app)
+        self.app = app
+        self.code = code
+        self.title("写入5分钟线")
+        self.geometry("700x460")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        self.busy = False
+
+        instruments = {i.code: i for i in app.manager.read_instruments()}  # type: ignore[union-attr]
+        if code not in instruments:
+            messagebox.showerror("错误", f"没有找到品种 {code}", parent=self)
+            self.destroy()
+            return
+        self.inst = instruments[code]
+        self.meta = app.manager.load_meta().get(code, {})  # type: ignore[union-attr]
+        self.market = self.meta.get("market", "crypto")
+        self.current = app.manager.lc5_info(code)  # type: ignore[union-attr]
+        self._build()
+
+    def _build(self) -> None:
+        nl = chr(10)
+        frm = ttk.Frame(self, padding=(16, 14))
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=(
+                "通达信的 5分 / 15分 / 30分 / 60分 周期都读这份 5 分钟数据，"
+                "15/30/60 分钟由通达信自动合并。" + nl
+                + "时间是 UTC（00:00~23:55），价格和放大倍数与日线一致。"
+            ),
+            wraplength=650,
+            justify="left",
+        ).pack(anchor="w")
+
+        info = (
+            f"代码：{self.inst.code}    简称：{self.inst.name}" + nl
+            + f"日线数据源：{self.meta.get('provider', '未知')} {self.meta.get('pair', '')}" + nl
+            + f"当前5分钟线："
+            + (
+                f"{self.current['bars']:,} 根    {self.current['first']} ~ {self.current['last']}"
+                if self.current["bars"] else "还没有写入"
+            )
+        )
+        ttk.Label(frm, text=info, justify="left", foreground="#374151").pack(
+            anchor="w", pady=(12, 10)
+        )
+
+        row = ttk.Frame(frm)
+        row.pack(anchor="w", pady=4)
+        ttk.Label(row, text="写入天数").pack(side="left")
+        self.days_var = tk.StringVar(value="30 天")
+        combo = ttk.Combobox(
+            row, textvariable=self.days_var, values=["7 天", "30 天", "90 天", "180 天"],
+            width=12, state="readonly",
+        )
+        combo.pack(side="left", padx=(8, 12))
+        ttk.Label(
+            row, text="1 天 288 根；选多久，5/15/30/60 分钟就能往前翻多久",
+            foreground="#6b7280",
+        ).pack(side="left")
+
+        ttk.Label(
+            frm,
+            text=(
+                "写入前请先完全关闭通达信。文件会写到 vipdoc\\sz\\fzline\\sz"
+                + self.inst.code + ".lc5。" + nl
+                + "数据源按 Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX 自动选择。"
+            ),
+            foreground="#6b7280",
+            wraplength=650,
+            justify="left",
+        ).pack(anchor="w", pady=(10, 6))
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.status_var, foreground="#2563eb").pack(
+            anchor="w", pady=(4, 2)
+        )
+
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x", pady=(8, 0))
+        self.btn_start = ttk.Button(bar, text="开始写入", command=self.start)
+        self.btn_start.pack(side="left")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="left", padx=8)
+
+        self.progress = ttk.Progressbar(frm, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(10, 0))
+
+        if self.market == "jp":
+            self.btn_start.configure(state="disabled")
+            self.status_var.set("日股暂不支持 5 分钟线（Yahoo 只提供最近 60 天）。")
+
+    def start(self) -> None:
+        if self.busy or self.market == "jp":
+            return
+        try:
+            self.app.manager.ensure_closed()  # type: ignore[union-attr]
+        except Exception as exc:
+            messagebox.showerror("无法写入", str(exc), parent=self)
+            return
+        days = int(self.days_var.get().split()[0])
+        base = self.meta.get("base") or infer_base_quote(self.inst.name)[0]
+        self.busy = True
+        self.btn_start.configure(state="disabled")
+        self.progress.start(12)
+        self.status_var.set(f"正在获取 {base} 近 {days} 天的 5 分钟线，请稍候...")
+        threading.Thread(target=self._worker, args=(days,), daemon=True).start()
+
+    def _worker(self, days: int) -> None:
+        try:
+            base = self.meta.get("base") or infer_base_quote(self.inst.name)[0]
+            res = fetch_klines(
+                base, "5m", days=days, proxy=self.app.cfg.get("proxy", "")
+            )
+            info = self.app.manager.write_5m(  # type: ignore[union-attr]
+                self.code, res.bars, res.provider, res.pair, days
+            )
+            self.after(0, lambda: self._done(res, info))
+        except Exception as exc:
+            self.after(0, lambda e=exc: self._error(e))
+
+    def _done(self, res, info: dict) -> None:
+        self.busy = False
+        self.progress.stop()
+        self.app.refresh()
+        messagebox.showinfo(
+            "5分钟线写入完成",
+            f"代码：{self.code} {self.inst.name}" + chr(10)
+            + f"数据源：{res.provider} {res.pair}" + chr(10)
+            + f"K线：{info['bars']:,} 根" + chr(10)
+            + f"区间：{info['first']} ~ {info['last']}" + chr(10) + chr(10)
+            + f"打开通达信，输入 {self.code}，"
+            + "按 5分 / 15分 / 30分 / 60分 查看。",
+            parent=self.app,
         )
         self.destroy()
+
+    def _error(self, exc: Exception) -> None:
+        self.busy = False
+        self.progress.stop()
+        self.btn_start.configure(state="normal")
+        self.status_var.set("")
+        messagebox.showerror("写入失败", str(exc), parent=self)
 
 
 class RescaleDialog(tk.Toplevel):

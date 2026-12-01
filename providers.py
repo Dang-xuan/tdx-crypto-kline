@@ -69,7 +69,7 @@ def normalize_symbol(text: str) -> tuple[str, str]:
     return base, quote
 
 
-def _http_json(url: str, timeout: int = 25, proxy: str = "") -> object:
+def _http_json(url: str, timeout: int = 25, proxy: str = "", attempts: int = 2) -> object:
     handlers = []
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -81,7 +81,7 @@ def _http_json(url: str, timeout: int = 25, proxy: str = "") -> object:
             pass
     opener = urllib.request.build_opener(*handlers, urllib.request.HTTPSHandler(context=ctx))
     last_error: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(max(1, attempts)):
         req = urllib.request.Request(
             url,
             headers={
@@ -101,19 +101,24 @@ def _http_json(url: str, timeout: int = 25, proxy: str = "") -> object:
             except Exception:
                 pass
             last_error = ProviderError(f"HTTP {exc.code} {detail}".strip())
-            if exc.code in (429, 500, 502, 503, 504) and attempt < 1:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                 time.sleep(2 + attempt * 2)
                 continue
             raise last_error
         except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as exc:
             last_error = ProviderError(f"网络错误：{exc}")
-            if attempt < 1:
+            if attempt < attempts - 1:
                 time.sleep(1 + attempt)
                 continue
             raise last_error
         except json.JSONDecodeError as exc:
             raise ProviderError(f"接口返回的不是 JSON：{exc}")
     raise last_error or ProviderError("网络请求失败")
+
+
+def _minute_json(url: str, timeout: int, proxy: str) -> object:
+    """分钟线接口：单次请求、短超时，失败立刻换下一个平台。"""
+    return _http_json(url, timeout=min(int(timeout), 12), proxy=proxy, attempts=1)
 
 
 JP_ALIASES = {
@@ -500,6 +505,364 @@ def _bitget(base: str, timeout: int, proxy: str):
     if len(bars) < MIN_BARS:
         raise ProviderError("Bitget 数据不足")
     return FetchResult("Bitget", symbol, "USDT", bars)
+
+
+# ---------- 分钟线 ----------
+
+INTERVALS = {
+    "5m": {"ms": 300_000, "binance": "5m", "bitget": "5min", "mexc": "5m",
+           "kucoin": "5min", "okx": "5m"},
+}
+
+MIN_MINUTE_BARS = 100
+
+
+def _ts(ms: int) -> dt.datetime:
+    return dt.datetime.fromtimestamp(int(ms) / 1000, tz=dt.timezone.utc).replace(tzinfo=None)
+
+
+def _clean_minute_bars(bars: Iterable[Bar]) -> list[Bar]:
+    by_ts: dict[dt.datetime, Bar] = {}
+    for bar in bars:
+        if bar.ts is None:
+            continue
+        if not all(isinstance(x, (int, float)) for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        if not all(x > 0 for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        high = max(bar.high, bar.open, bar.close, bar.low)
+        low = min(bar.low, bar.open, bar.close, bar.high)
+        amount = bar.amount if bar.amount > 0 else bar.volume * bar.close
+        by_ts[bar.ts] = Bar(
+            date=bar.ts.date(),
+            open=float(bar.open),
+            high=float(high),
+            low=float(low),
+            close=float(bar.close),
+            volume=max(0.0, float(bar.volume)),
+            amount=max(0.0, float(amount)),
+            ts=bar.ts,
+        )
+    return [by_ts[t] for t in sorted(by_ts)]
+
+
+def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                    timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    symbol = f"{base}USDT"
+    endpoints = ["https://data-api.binance.vision", "https://api.binance.com"]
+    errors = []
+    for endpoint in endpoints:
+        rows: list = []
+        cursor = start_ms
+        try:
+            for _ in range(90):
+                url = (
+                    f"{endpoint}/api/v3/klines?symbol={symbol}"
+                    f"&interval={spec['binance']}&limit=1000&startTime={cursor}"
+                )
+                data = _minute_json(url, timeout, proxy)
+                if not isinstance(data, list):
+                    raise ProviderError("返回格式异常")
+                if not data:
+                    break
+                rows.extend(data)
+                last = int(data[-1][0])
+                if last < cursor:
+                    break
+                if len(data) < 1000:
+                    break
+                cursor = last + spec["ms"]
+                if cursor >= end_ms:
+                    break
+                time.sleep(0.12)
+            if len(rows) >= MIN_MINUTE_BARS:
+                break
+        except ProviderError as exc:
+            errors.append(f"{endpoint}: {exc}")
+            rows = []
+    if not rows:
+        raise ProviderError("Binance 无数据（" + "；".join(errors) + "）")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, v = row[:6]
+            quote_vol = row[7] if len(row) > 7 else 0
+            vol = float(v)
+            amount = float(quote_vol) if quote_vol else vol * float(c)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            vol, amount, ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                   timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    symbol = f"{base}USDT"
+    rows: list = []
+    end = end_ms
+    for _ in range(90):
+        url = (
+            "https://api.bitget.com/api/v2/spot/market/candles"
+            f"?symbol={symbol}&granularity={spec['bitget']}&limit=1000&endTime={end}"
+        )
+        data = _minute_json(url, timeout, proxy)
+        if not isinstance(data, dict):
+            raise ProviderError("Bitget 返回格式异常")
+        if str(data.get("code")) != "00000":
+            raise ProviderError(f"Bitget: {data.get('msg') or data.get('code')}")
+        batch = data.get("data") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        oldest = min(int(r[0]) for r in batch)
+        if oldest <= start_ms or len(batch) < 2:
+            break
+        end = oldest - 1
+        time.sleep(0.1)
+    if len(rows) < MIN_MINUTE_BARS:
+        raise ProviderError("Bitget 数据不足")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, vol = row[:6]
+            quote_vol = row[6] if len(row) > 6 else 0
+            v = float(vol)
+            amount = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            v, amount, ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                 timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    symbol = f"{base}USDT"
+    rows: list = []
+    cursor = start_ms
+    for _ in range(90):
+        url = (
+            "https://api.mexc.com/api/v3/klines?"
+            + urllib.parse.urlencode({
+                "symbol": symbol, "interval": spec["mexc"],
+                "limit": 1000, "startTime": cursor,
+            })
+        )
+        data = _minute_json(url, timeout, proxy)
+        if not isinstance(data, list):
+            raise ProviderError(f"MEXC: {data}")
+        if not data:
+            break
+        rows.extend(data)
+        last = int(data[-1][0])
+        if last < cursor or len(data) < 1000:
+            break
+        cursor = last + spec["ms"]
+        if cursor >= end_ms:
+            break
+        time.sleep(0.1)
+    if len(rows) < MIN_MINUTE_BARS:
+        raise ProviderError("MEXC 数据不足")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, vol = row[:6]
+            quote_vol = row[7] if len(row) > 7 else 0
+            v = float(vol)
+            amount = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            v, amount, ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                   timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    symbol = f"{base}-USDT"
+    rows: list = []
+    end_at = end_ms // 1000
+    for _ in range(90):
+        params = urllib.parse.urlencode({
+            "type": spec["kucoin"], "symbol": symbol,
+            "startAt": start_ms // 1000, "endAt": end_at,
+        })
+        data = _minute_json("https://api.kucoin.com/api/v1/market/candles?" + params,
+                            timeout, proxy)
+        if not isinstance(data, dict):
+            raise ProviderError("KuCoin 返回格式异常")
+        if str(data.get("code")) != "200000":
+            raise ProviderError(f"KuCoin: {data.get('msg') or data.get('code')}")
+        batch = data.get("data") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        oldest = min(int(r[0]) for r in batch)
+        if oldest * 1000 <= start_ms or len(batch) < 2:
+            break
+        end_at = oldest - 1
+        time.sleep(0.1)
+    if len(rows) < MIN_MINUTE_BARS:
+        raise ProviderError("KuCoin 数据不足")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, c, h, l, vol = row[:6]
+            turnover = row[6] if len(row) > 6 else 0
+            v = float(vol)
+            amount = float(turnover) if turnover else v * float(c)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            v, amount, ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    inst = f"{base}-USDT"
+    rows: list = []
+    after = ""
+    req_timeout = min(timeout, 10)
+    for _ in range(120):
+        url = (
+            "https://www.okx.com/api/v5/market/history-candles"
+            f"?instId={inst}&bar={spec['okx']}&limit=100"
+        )
+        if after:
+            url += f"&after={after}"
+        data = _minute_json(url, req_timeout, proxy)
+        if not isinstance(data, dict):
+            raise ProviderError("OKX 返回格式异常")
+        if str(data.get("code")) != "0":
+            raise ProviderError(f"OKX: {data.get('msg') or data.get('code')}")
+        batch = data.get("data") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        oldest = int(batch[-1][0])
+        if oldest <= start_ms or len(batch) < 100:
+            break
+        after = oldest
+        time.sleep(0.06)
+    if len(rows) < MIN_MINUTE_BARS:
+        raise ProviderError("OKX 数据不足")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, h, l, c, vol = row[:6]
+            quote_vol = row[7] if len(row) > 7 else 0
+            v = float(vol)
+            amount = float(quote_vol) if quote_vol else v * float(c)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            v, amount, ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
+                     timeout: int, proxy: str) -> list[Bar]:
+    pair = f"t{base}USD"
+    rows: list = []
+    cursor = start_ms
+    for _ in range(30):
+        url = (
+            f"https://api-pub.bitfinex.com/v2/candles/trade:{interval}:{pair}/hist"
+            f"?limit=10000&sort=1&start={cursor}&end={end_ms}"
+        )
+        data = _minute_json(url, timeout, proxy)
+        if not isinstance(data, list) or not data:
+            break
+        if isinstance(data[0], str):
+            raise ProviderError(f"Bitfinex: {data}")
+        rows.extend(data)
+        newest = max(int(r[0]) for r in data if isinstance(r, list) and r)
+        if newest <= cursor or len(data) < 10000:
+            break
+        cursor = newest + 1
+        time.sleep(0.1)
+    if len(rows) < MIN_MINUTE_BARS:
+        raise ProviderError("Bitfinex 无数据")
+    bars = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            ts, o, c, h, l, v = row[:6]
+            vol = float(v)
+            bars.append(Bar(_ts(ts).date(), float(o), float(h), float(l), float(c),
+                            vol, vol * float(c), ts=_ts(ts)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_minute_bars(bars)
+
+
+def fetch_klines(
+    symbol: str,
+    interval: str = "5m",
+    days: int = 30,
+    timeout: int = 25,
+    proxy: str = "",
+) -> FetchResult:
+    """抓取分钟线。按 Binance → Bitget → MEXC → KuCoin → OKX 的顺序尝试。"""
+    if interval not in INTERVALS:
+        raise ProviderError(f"暂不支持周期 {interval}")
+    base, _ = normalize_symbol(symbol)
+    days = max(1, min(int(days), 365))
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - days * 86400 * 1000
+    spec = INTERVALS[interval]
+    providers = [
+        ("Binance", _binance_klines),
+        ("Bitfinex", _bitfinex_klines),
+        ("Bitget", _bitget_klines),
+        ("MEXC", _mexc_klines),
+        ("KuCoin", _kucoin_klines),
+        ("OKX", _okx_klines),
+    ]
+    errors: list[str] = []
+    started = time.time()
+    deadline = started + 110
+    for name, func in providers:
+        if time.time() > deadline:
+            errors.append(f"{name}: 跳过（总耗时超过 110 秒）")
+            continue
+        try:
+            left = max(8, min(timeout, int(deadline - time.time())))
+            bars = func(base, interval, start_ms, now_ms, left, proxy)
+            if len(bars) >= MIN_MINUTE_BARS:
+                if name == "Bitfinex":
+                    pair, quote = f"t{base}USD", "USD"
+                elif name in ("KuCoin", "OKX"):
+                    pair, quote = f"{base}-USDT", "USDT"
+                else:
+                    pair, quote = f"{base}USDT", "USDT"
+                return FetchResult(name, pair, quote, bars)
+            errors.append(f"{name}: 数据不足")
+        except ProviderError as exc:
+            errors.append(f"{name}: {exc}")
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+    raise ProviderError(
+        f"没有找到 {base} 的 {interval} 数据。" + chr(10) + chr(10).join(errors)
+    )
 
 
 def fetch_daily(
