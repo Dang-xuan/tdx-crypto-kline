@@ -593,7 +593,8 @@ def _clean_minute_bars(bars: Iterable[Bar]) -> list[Bar]:
 
 
 def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                    timeout: int, proxy: str) -> list[Bar]:
+                    timeout: int, proxy: str,
+                    progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     symbol = f"{base}USDT"
     endpoints = ["https://data-api.binance.vision", "https://api.binance.com"]
@@ -613,6 +614,8 @@ def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
                 if not data:
                     break
                 rows.extend(data)
+                if progress:
+                    progress(len(rows))
                 last = int(data[-1][0])
                 if last < cursor:
                     break
@@ -646,7 +649,8 @@ def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 
 def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                   timeout: int, proxy: str) -> list[Bar]:
+                   timeout: int, proxy: str,
+                   progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     symbol = f"{base}USDT"
     rows: list = []
@@ -665,6 +669,8 @@ def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if not batch:
             break
         rows.extend(batch)
+        if progress:
+            progress(len(rows))
         oldest = min(int(r[0]) for r in batch)
         if oldest <= start_ms or len(batch) < 2:
             break
@@ -689,7 +695,8 @@ def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 
 def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                 timeout: int, proxy: str) -> list[Bar]:
+                 timeout: int, proxy: str,
+                 progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     symbol = f"{base}USDT"
     rows: list = []
@@ -708,6 +715,8 @@ def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if not data:
             break
         rows.extend(data)
+        if progress:
+            progress(len(rows))
         last = int(data[-1][0])
         if last < cursor or len(data) < 1000:
             break
@@ -734,7 +743,8 @@ def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 
 def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                   timeout: int, proxy: str) -> list[Bar]:
+                   timeout: int, proxy: str,
+                   progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     symbol = f"{base}-USDT"
     rows: list = []
@@ -754,6 +764,8 @@ def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if not batch:
             break
         rows.extend(batch)
+        if progress:
+            progress(len(rows))
         oldest = min(int(r[0]) for r in batch)
         if oldest * 1000 <= start_ms or len(batch) < 2:
             break
@@ -778,7 +790,8 @@ def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 
 def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                timeout: int, proxy: str) -> list[Bar]:
+                timeout: int, proxy: str,
+                progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     inst = f"{base}-USDT"
     rows: list = []
@@ -800,6 +813,8 @@ def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if not batch:
             break
         rows.extend(batch)
+        if progress:
+            progress(len(rows))
         oldest = int(batch[-1][0])
         if oldest <= start_ms or len(batch) < 100:
             break
@@ -824,7 +839,8 @@ def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 
 def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
-                     timeout: int, proxy: str) -> list[Bar]:
+                     timeout: int, proxy: str,
+                     progress: Callable[[int], None] | None = None) -> list[Bar]:
     spec = INTERVALS[interval]
     if not spec.get("bitfinex"):
         raise ProviderError(f"Bitfinex 不支持 {interval}")
@@ -842,6 +858,8 @@ def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if isinstance(data[0], str):
             raise ProviderError(f"Bitfinex: {data}")
         rows.extend(data)
+        if progress:
+            progress(len(rows))
         newest = max(int(r[0]) for r in data if isinstance(r, list) and r)
         if newest <= cursor or len(data) < 10000:
             break
@@ -870,6 +888,7 @@ def fetch_klines(
     timeout: int = 25,
     proxy: str = "",
     min_bars: int = 100,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> FetchResult:
     """抓取分钟线。按 Binance → Bitget → MEXC → KuCoin → OKX 的顺序尝试。"""
     if interval not in INTERVALS:
@@ -879,6 +898,7 @@ def fetch_klines(
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - days * 86400 * 1000
     spec = INTERVALS[interval]
+    total_bars = max(1, int(days * 86_400_000 / spec["ms"]))
     providers = [
         ("Binance", _binance_klines, "binance"),
         ("Bitfinex", _bitfinex_klines, "bitfinex"),
@@ -896,9 +916,18 @@ def fetch_klines(
         if time.time() > deadline:
             errors.append(f"{name}: 跳过（总耗时超过 110 秒）")
             continue
+
+        def _report(got: int, _name: str = name) -> None:
+            if progress:
+                try:
+                    progress(_name, got, total_bars)
+                except Exception:
+                    pass
+
+        _report(0)
         try:
             left = max(8, min(timeout, int(deadline - time.time())))
-            bars = func(base, interval, start_ms, now_ms, left, proxy)
+            bars = func(base, interval, start_ms, now_ms, left, proxy, _report)
             if len(bars) >= min_bars:
                 if name == "Bitfinex":
                     pair, quote = f"t{base}USD", "USD"

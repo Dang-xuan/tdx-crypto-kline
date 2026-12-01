@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.5.0"
+APP_TITLE = "通达信行情工具 v1.5.1"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -871,7 +871,9 @@ class ExportDialog(tk.Toplevel):
         self.btn_start.pack(side="left")
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="left", padx=8)
 
-        self.progress = ttk.Progressbar(frm, mode="indeterminate")
+        self.progress = ttk.Progressbar(
+            frm, mode="determinate", maximum=100, value=0
+        )
         self.progress.pack(fill="x", pady=(10, 0))
 
         self.period_var.trace_add("write", lambda *a: self._update_estimate())
@@ -955,7 +957,7 @@ class ExportDialog(tk.Toplevel):
 
         self.busy = True
         self.btn_start.configure(state="disabled")
-        self.progress.start(12)
+        self.progress.configure(value=0)
         self.status_var.set(f"正在获取 {base} 的 {interval} 数据...")
         threading.Thread(
             target=self._worker,
@@ -971,7 +973,9 @@ class ExportDialog(tk.Toplevel):
             res = fetch_klines(
                 base, interval, days=days,
                 proxy=self.app.cfg.get("proxy", ""), min_bars=1,
+                progress=self._progress,
             )
+            self.after(0, lambda: self.status_var.set("正在写 CSV..."))
             count = write_csv(
                 self.out_path, res.bars,  # type: ignore[arg-type]
                 scale=scale, display_prices=display, date_only=date_only,
@@ -980,9 +984,17 @@ class ExportDialog(tk.Toplevel):
         except Exception as exc:
             self.after(0, lambda e=exc: self._error(e))
 
+    def _progress(self, provider: str, got: int, total: int) -> None:
+        self.after(0, lambda: self._progress_ui(provider, got, total))
+
+    def _progress_ui(self, provider: str, got: int, total: int) -> None:
+        pct = min(99.0, got * 100.0 / max(1, total))
+        self.progress.configure(value=pct)
+        self.status_var.set(f"{provider}：已获取 {got:,} / {total:,} 根")
+
     def _done(self, res, count: int) -> None:
         self.busy = False
-        self.progress.stop()
+        self.progress.configure(value=100)
         self.status_var.set("")
         messagebox.showinfo(
             "导出完成",
@@ -997,7 +1009,7 @@ class ExportDialog(tk.Toplevel):
 
     def _error(self, exc: Exception) -> None:
         self.busy = False
-        self.progress.stop()
+        self.progress.configure(value=0)
         self.btn_start.configure(state="normal")
         self.status_var.set("")
         messagebox.showerror("导出失败", str(exc), parent=self)

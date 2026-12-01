@@ -118,6 +118,7 @@ THENA 的交易所代码是 **THE**，输入 `THENA` 会自动映射到 `THE`，
 - 文件是 UTF-8 BOM，Excel 双击打开不会乱码
 - 导出只读网络数据，不改通达信文件，**通达信开着也能用**
 - 默认保存到工具目录的 `export\` 下，也可以自己选路径
+- 导出时有**真实进度条**，显示“已获取 X / 总共 Y 根”
 
 数据源按 `Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX` 自动选择。
 
