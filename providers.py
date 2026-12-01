@@ -510,12 +510,58 @@ def _bitget(base: str, timeout: int, proxy: str):
 # ---------- 分钟线 ----------
 
 INTERVALS = {
-    "5m": {"ms": 300_000, "binance": "5m", "bitget": "5min", "mexc": "5m",
-           "kucoin": "5min", "okx": "5m"},
+    "1m": {
+        "ms": 60_000, "binance": "1m", "bitfinex": "1m", "bitget": "1min",
+        "mexc": "1m", "kucoin": "1min", "okx": "1m",
+    },
+    "3m": {
+        "ms": 180_000, "binance": "3m", "bitget": "3min",
+        "kucoin": "3min", "okx": "3m",
+    },
+    "5m": {
+        "ms": 300_000, "binance": "5m", "bitfinex": "5m", "bitget": "5min",
+        "mexc": "5m", "kucoin": "5min", "okx": "5m",
+    },
+    "15m": {
+        "ms": 900_000, "binance": "15m", "bitfinex": "15m", "bitget": "15min",
+        "mexc": "15m", "kucoin": "15min", "okx": "15m",
+    },
+    "30m": {
+        "ms": 1_800_000, "binance": "30m", "bitfinex": "30m", "bitget": "30min",
+        "mexc": "30m", "kucoin": "30min", "okx": "30m",
+    },
+    "1h": {
+        "ms": 3_600_000, "binance": "1h", "bitfinex": "1h", "bitget": "1h",
+        "mexc": "60m", "kucoin": "1hour", "okx": "1H",
+    },
+    "2h": {
+        "ms": 7_200_000, "binance": "2h", "bitget": "2h",
+        "kucoin": "2hour", "okx": "2H",
+    },
+    "4h": {
+        "ms": 14_400_000, "binance": "4h", "bitget": "4h",
+        "mexc": "4h", "kucoin": "4hour", "okx": "4H",
+    },
+    "6h": {
+        "ms": 21_600_000, "binance": "6h", "bitfinex": "6h", "bitget": "6h",
+        "kucoin": "6hour", "okx": "6H",
+    },
+    "8h": {
+        "ms": 28_800_000, "binance": "8h", "kucoin": "8hour",
+    },
+    "12h": {
+        "ms": 43_200_000, "binance": "12h", "bitfinex": "12h", "bitget": "12h",
+        "kucoin": "12hour", "okx": "12H",
+    },
+    "1d": {
+        "ms": 86_400_000, "binance": "1d", "bitfinex": "1D", "bitget": "1day",
+        "mexc": "1d", "kucoin": "1day", "okx": "1D",
+    },
+    "1w": {
+        "ms": 604_800_000, "binance": "1w", "bitfinex": "1W", "bitget": "1week",
+        "mexc": "1W", "kucoin": "1week", "okx": "1W",
+    },
 }
-
-MIN_MINUTE_BARS = 100
-
 
 def _ts(ms: int) -> dt.datetime:
     return dt.datetime.fromtimestamp(int(ms) / 1000, tz=dt.timezone.utc).replace(tzinfo=None)
@@ -556,7 +602,7 @@ def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
         rows: list = []
         cursor = start_ms
         try:
-            for _ in range(90):
+            for _ in range(200):
                 url = (
                     f"{endpoint}/api/v3/klines?symbol={symbol}"
                     f"&interval={spec['binance']}&limit=1000&startTime={cursor}"
@@ -576,7 +622,7 @@ def _binance_klines(base: str, interval: str, start_ms: int, end_ms: int,
                 if cursor >= end_ms:
                     break
                 time.sleep(0.12)
-            if len(rows) >= MIN_MINUTE_BARS:
+            if len(rows) >= 2:
                 break
         except ProviderError as exc:
             errors.append(f"{endpoint}: {exc}")
@@ -605,7 +651,7 @@ def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
     symbol = f"{base}USDT"
     rows: list = []
     end = end_ms
-    for _ in range(90):
+    for _ in range(200):
         url = (
             "https://api.bitget.com/api/v2/spot/market/candles"
             f"?symbol={symbol}&granularity={spec['bitget']}&limit=1000&endTime={end}"
@@ -624,7 +670,7 @@ def _bitget_klines(base: str, interval: str, start_ms: int, end_ms: int,
             break
         end = oldest - 1
         time.sleep(0.1)
-    if len(rows) < MIN_MINUTE_BARS:
+    if len(rows) < 2:
         raise ProviderError("Bitget 数据不足")
     bars = []
     for row in rows:
@@ -648,7 +694,7 @@ def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
     symbol = f"{base}USDT"
     rows: list = []
     cursor = start_ms
-    for _ in range(90):
+    for _ in range(200):
         url = (
             "https://api.mexc.com/api/v3/klines?"
             + urllib.parse.urlencode({
@@ -669,7 +715,7 @@ def _mexc_klines(base: str, interval: str, start_ms: int, end_ms: int,
         if cursor >= end_ms:
             break
         time.sleep(0.1)
-    if len(rows) < MIN_MINUTE_BARS:
+    if len(rows) < 2:
         raise ProviderError("MEXC 数据不足")
     bars = []
     for row in rows:
@@ -693,7 +739,7 @@ def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
     symbol = f"{base}-USDT"
     rows: list = []
     end_at = end_ms // 1000
-    for _ in range(90):
+    for _ in range(200):
         params = urllib.parse.urlencode({
             "type": spec["kucoin"], "symbol": symbol,
             "startAt": start_ms // 1000, "endAt": end_at,
@@ -713,7 +759,7 @@ def _kucoin_klines(base: str, interval: str, start_ms: int, end_ms: int,
             break
         end_at = oldest - 1
         time.sleep(0.1)
-    if len(rows) < MIN_MINUTE_BARS:
+    if len(rows) < 2:
         raise ProviderError("KuCoin 数据不足")
     bars = []
     for row in rows:
@@ -738,7 +784,7 @@ def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
     rows: list = []
     after = ""
     req_timeout = min(timeout, 10)
-    for _ in range(120):
+    for _ in range(300):
         url = (
             "https://www.okx.com/api/v5/market/history-candles"
             f"?instId={inst}&bar={spec['okx']}&limit=100"
@@ -759,7 +805,7 @@ def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
             break
         after = oldest
         time.sleep(0.06)
-    if len(rows) < MIN_MINUTE_BARS:
+    if len(rows) < 2:
         raise ProviderError("OKX 数据不足")
     bars = []
     for row in rows:
@@ -779,12 +825,15 @@ def _okx_klines(base: str, interval: str, start_ms: int, end_ms: int,
 
 def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
                      timeout: int, proxy: str) -> list[Bar]:
+    spec = INTERVALS[interval]
+    if not spec.get("bitfinex"):
+        raise ProviderError(f"Bitfinex 不支持 {interval}")
     pair = f"t{base}USD"
     rows: list = []
     cursor = start_ms
     for _ in range(30):
         url = (
-            f"https://api-pub.bitfinex.com/v2/candles/trade:{interval}:{pair}/hist"
+            f"https://api-pub.bitfinex.com/v2/candles/trade:{spec['bitfinex']}:{pair}/hist"
             f"?limit=10000&sort=1&start={cursor}&end={end_ms}"
         )
         data = _minute_json(url, timeout, proxy)
@@ -798,7 +847,7 @@ def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
             break
         cursor = newest + 1
         time.sleep(0.1)
-    if len(rows) < MIN_MINUTE_BARS:
+    if len(rows) < 2:
         raise ProviderError("Bitfinex 无数据")
     bars = []
     for row in rows:
@@ -820,6 +869,7 @@ def fetch_klines(
     days: int = 30,
     timeout: int = 25,
     proxy: str = "",
+    min_bars: int = 100,
 ) -> FetchResult:
     """抓取分钟线。按 Binance → Bitget → MEXC → KuCoin → OKX 的顺序尝试。"""
     if interval not in INTERVALS:
@@ -830,24 +880,26 @@ def fetch_klines(
     start_ms = now_ms - days * 86400 * 1000
     spec = INTERVALS[interval]
     providers = [
-        ("Binance", _binance_klines),
-        ("Bitfinex", _bitfinex_klines),
-        ("Bitget", _bitget_klines),
-        ("MEXC", _mexc_klines),
-        ("KuCoin", _kucoin_klines),
-        ("OKX", _okx_klines),
+        ("Binance", _binance_klines, "binance"),
+        ("Bitfinex", _bitfinex_klines, "bitfinex"),
+        ("Bitget", _bitget_klines, "bitget"),
+        ("MEXC", _mexc_klines, "mexc"),
+        ("KuCoin", _kucoin_klines, "kucoin"),
+        ("OKX", _okx_klines, "okx"),
     ]
     errors: list[str] = []
     started = time.time()
     deadline = started + 110
-    for name, func in providers:
+    for name, func, key in providers:
+        if not spec.get(key):
+            continue
         if time.time() > deadline:
             errors.append(f"{name}: 跳过（总耗时超过 110 秒）")
             continue
         try:
             left = max(8, min(timeout, int(deadline - time.time())))
             bars = func(base, interval, start_ms, now_ms, left, proxy)
-            if len(bars) >= MIN_MINUTE_BARS:
+            if len(bars) >= min_bars:
                 if name == "Bitfinex":
                     pair, quote = f"t{base}USD", "USD"
                 elif name in ("KuCoin", "OKX"):
@@ -855,7 +907,7 @@ def fetch_klines(
                 else:
                     pair, quote = f"{base}USDT", "USDT"
                 return FetchResult(name, pair, quote, bars)
-            errors.append(f"{name}: 数据不足")
+            errors.append(f"{name}: 数据不足（{len(bars)} 根）")
         except ProviderError as exc:
             errors.append(f"{name}: {exc}")
         except Exception as exc:

@@ -23,7 +23,9 @@ from core import (
     strip_scale_suffix,
     suggest_scale,
 )
+from export import estimate_bars, write_csv
 from providers import (
+    INTERVALS,
     ProviderError,
     fetch_daily,
     fetch_jp_daily,
@@ -33,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.4.0"
+APP_TITLE = "通达信行情工具 v1.5.0"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -41,6 +43,21 @@ if getattr(sys, "frozen", False):
 else:
     DATA_ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = DATA_ROOT / "config.json"
+
+KLINE_CHOICES = [
+    ("1分钟", "1m"),
+    ("3分钟", "3m"),
+    ("5分钟", "5m"),
+    ("15分钟", "15m"),
+    ("30分钟", "30m"),
+    ("1小时", "1h"),
+    ("2小时", "2h"),
+    ("4小时", "4h"),
+    ("6小时", "6h"),
+    ("12小时", "12h"),
+    ("1天", "1d"),
+    ("1周", "1w"),
+]
 
 SCALE_CHOICES = [
     "自动", "×1", "×10", "×100", "×1,000", "×10,000", "×100,000",
@@ -183,7 +200,7 @@ class App(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("TButton", font=("Microsoft YaHei", 10), padding=(10, 5))
+        style.configure("TButton", font=("Microsoft YaHei", 10), padding=(7, 4))
         style.configure("TLabel", font=("Microsoft YaHei", 10), background="#f3f4f6")
         style.configure("Treeview", font=("Microsoft YaHei", 10), rowheight=26)
         style.configure("Treeview.Heading", font=("Microsoft YaHei", 10, "bold"))
@@ -209,15 +226,17 @@ class App(tk.Tk):
         bar.pack(fill="x")
         self.btn_add = ttk.Button(bar, text="添加品种", command=self.on_add)
         self.btn_update = ttk.Button(bar, text="更新选中", command=self.on_update)
-        self.btn_rescale = ttk.Button(bar, text="低价币放大", command=self.on_rescale)
-        self.btn_minute = ttk.Button(bar, text="写入5分钟线", command=self.on_minute)
+        self.btn_rescale = ttk.Button(bar, text="低价放大", command=self.on_rescale)
+        self.btn_minute = ttk.Button(bar, text="写入5分钟", command=self.on_minute)
+        self.btn_export = ttk.Button(bar, text="导出CSV", command=self.on_export)
         self.btn_delete = ttk.Button(bar, text="删除选中", command=self.on_delete)
         self.btn_restore = ttk.Button(bar, text="还原备份", command=self.on_restore)
         self.btn_refresh = ttk.Button(bar, text="刷新列表", command=self.refresh)
-        self.btn_open = ttk.Button(bar, text="打开数据目录", command=self.on_open_data)
+        self.btn_open = ttk.Button(bar, text="数据目录", command=self.on_open_data)
         for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_minute,
-                  self.btn_delete, self.btn_restore, self.btn_refresh, self.btn_open):
-            b.pack(side="left", padx=(0, 8))
+                  self.btn_export, self.btn_delete, self.btn_restore,
+                  self.btn_refresh, self.btn_open):
+            b.pack(side="left", padx=(0, 6))
 
         box = ttk.Frame(self, padding=(14, 0, 14, 0))
         box.pack(fill="both", expand=True)
@@ -263,7 +282,7 @@ class App(tk.Tk):
         self.busy = busy
         state = "disabled" if busy else "normal"
         for b in (self.btn_add, self.btn_update, self.btn_rescale, self.btn_minute,
-                  self.btn_delete, self.btn_restore, self.btn_refresh):
+                  self.btn_export, self.btn_delete, self.btn_restore, self.btn_refresh):
             b.configure(state=state)
         if text:
             self.set_status(text)
@@ -380,6 +399,11 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "请先在列表中选择一个品种。", parent=self)
             return
         MinuteDialog(self, code)
+
+    def on_export(self) -> None:
+        if self.busy or not self.manager:
+            return
+        ExportDialog(self, self.selected_code())
 
     def on_add(self) -> None:
         if self.busy:
@@ -718,6 +742,265 @@ class AddDialog(tk.Toplevel):
         self.destroy()
         if want5m:
             self.app.after(80, lambda: MinuteDialog(self.app, inst.code))
+
+
+class ExportDialog(tk.Toplevel):
+    def __init__(self, app: App, code: str | None = None):
+        super().__init__(app)
+        self.app = app
+        self.code = code
+        self.inst = None
+        self.meta: dict = {}
+        self.default_base = ""
+        self.scale = 1.0
+        self.market = "crypto"
+        self.busy = False
+        self.out_path: Path | None = None
+
+        if code and app.manager:
+            instruments = {i.code: i for i in app.manager.read_instruments()}
+            inst = instruments.get(code)
+            if inst:
+                self.inst = inst
+                self.meta = app.manager.load_meta().get(code, {})
+                self.default_base = self.meta.get("base") or infer_base_quote(inst.name)[0]
+                self.scale = inst.scale
+                self.market = self.meta.get("market", "crypto")
+
+        self.title("导出 CSV")
+        self.geometry("700x480")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        self._build()
+
+    def _build(self) -> None:
+        nl = chr(10)
+        frm = ttk.Frame(self, padding=(16, 14))
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=(
+                "把交易所 K 线导出成 CSV，Excel、TradingView、Python 都能直接用。" + nl
+                + "时间是 UTC；默认导出真实价格，不包含通达信的放大倍数。"
+            ),
+            justify="left",
+            wraplength=660,
+        ).pack(anchor="w")
+
+        if self.inst:
+            info = (
+                f"已选品种：{self.inst.code} {self.inst.name}    "
+                f"日线数据源：{self.meta.get('provider', '未知')}    "
+                f"价格放大：{format_scale(self.scale)}"
+            )
+        else:
+            info = "未选中品种，可以直接输入币种代码导出任意币种。"
+        ttk.Label(frm, text=info, foreground="#374151").pack(anchor="w", pady=(8, 10))
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="币种代码", width=12).pack(side="left")
+        self.symbol_var = tk.StringVar(value=self.default_base)
+        ttk.Entry(row, textvariable=self.symbol_var, width=22).pack(side="left", padx=(0, 8))
+        ttk.Label(row, text="例如 BTC、ETH、XMR、THENA", foreground="#6b7280").pack(side="left")
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="K线周期", width=12).pack(side="left")
+        self.period_var = tk.StringVar(value="5分钟")
+        self.period_labels = [label for label, _ in KLINE_CHOICES]
+        ttk.Combobox(
+            row, textvariable=self.period_var, values=self.period_labels,
+            width=14, state="readonly",
+        ).pack(side="left", padx=(0, 8))
+        ttk.Label(row, text="1分钟 ~ 1周", foreground="#6b7280").pack(side="left")
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="历史天数", width=12).pack(side="left")
+        self.days_var = tk.StringVar(value="30")
+        days_box = ttk.Combobox(
+            row, textvariable=self.days_var,
+            values=["1", "3", "7", "14", "30", "90", "180", "365", "730"],
+            width=10,
+        )
+        days_box.pack(side="left", padx=(0, 8))
+        ttk.Label(
+            row, text="可以直接输入数字；1分钟建议不超过 30 天",
+            foreground="#6b7280",
+        ).pack(side="left")
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=(8, 2))
+        self.display_var = tk.BooleanVar(value=False)
+        cb = ttk.Checkbutton(
+            row,
+            text=f"按通达信显示价格导出（含放大倍数 {format_scale(self.scale)}）",
+            variable=self.display_var,
+        )
+        cb.pack(side="left")
+        if self.scale <= 1:
+            cb.configure(state="disabled")
+
+        self.estimate_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.estimate_var, foreground="#2563eb").pack(
+            anchor="w", pady=(6, 2)
+        )
+
+        ttk.Label(
+            frm,
+            text=(
+                "数据源会自动选择：Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX。" + nl
+                + "导出不会修改通达信文件，通达信开着也能用。"
+            ),
+            foreground="#6b7280",
+            justify="left",
+            wraplength=660,
+        ).pack(anchor="w", pady=(6, 4))
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.status_var, foreground="#2563eb").pack(
+            anchor="w", pady=(4, 0)
+        )
+
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x", pady=(10, 0))
+        self.btn_start = ttk.Button(bar, text="导出", command=self.start)
+        self.btn_start.pack(side="left")
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="left", padx=8)
+
+        self.progress = ttk.Progressbar(frm, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(10, 0))
+
+        self.period_var.trace_add("write", lambda *a: self._update_estimate())
+        self.days_var.trace_add("write", lambda *a: self._update_estimate())
+        self._update_estimate()
+
+        if self.market == "jp":
+            self.btn_start.configure(state="disabled")
+            self.estimate_var.set("日股暂不支持导出 CSV（当前只支持加密货币）。")
+
+    def _interval(self) -> str:
+        for label, code in KLINE_CHOICES:
+            if label == self.period_var.get():
+                return code
+        return "5m"
+
+    def _days(self) -> int:
+        try:
+            return int(self.days_var.get().strip())
+        except ValueError:
+            return 0
+
+    def _update_estimate(self) -> None:
+        if self.market == "jp":
+            return
+        days = self._days()
+        interval = self._interval()
+        if days <= 0:
+            self.estimate_var.set("请输入有效的天数。")
+            return
+        est = estimate_bars(INTERVALS[interval]["ms"] // 1000, days)
+        text = f"预计约 {est:,} 根 K 线，UTC 时间"
+        if est > 200_000:
+            text += "  ——  太多了，请减少天数"
+            self.estimate_var.set(text)
+        else:
+            self.estimate_var.set(text)
+
+    def start(self) -> None:
+        if self.busy or self.market == "jp":
+            return
+        try:
+            base, _ = normalize_symbol(self.symbol_var.get())
+        except ProviderError as exc:
+            messagebox.showerror("代码不对", str(exc), parent=self)
+            return
+        days = self._days()
+        interval = self._interval()
+        if days < 1 or days > 3650:
+            messagebox.showwarning("天数不对", "请输入 1~3650 天。", parent=self)
+            return
+        est = estimate_bars(INTERVALS[interval]["ms"] // 1000, days)
+        if est > 200_000:
+            messagebox.showwarning(
+                "数据太多",
+                f"预计 {est:,} 根，超过 20 万根。请减少天数，或改用更大的周期。",
+                parent=self,
+            )
+            return
+
+        use_scale = self.scale if (self.inst and base == self.default_base) else 1.0
+        display = bool(self.display_var.get()) and use_scale > 1
+        date_only = interval in ("1d", "1w")
+
+        out_dir = DATA_ROOT / "export"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        default_name = (
+            f"{base}_{interval}_{dt.datetime.now():%Y%m%d_%H%M}.csv"
+        )
+        chosen = filedialog.asksaveasfilename(
+            parent=self,
+            title="保存 CSV",
+            initialdir=str(out_dir),
+            initialfile=default_name,
+            defaultextension=".csv",
+            filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        self.out_path = Path(chosen)
+
+        self.busy = True
+        self.btn_start.configure(state="disabled")
+        self.progress.start(12)
+        self.status_var.set(f"正在获取 {base} 的 {interval} 数据...")
+        threading.Thread(
+            target=self._worker,
+            args=(base, interval, days, use_scale, display, date_only),
+            daemon=True,
+        ).start()
+
+    def _worker(
+        self, base: str, interval: str, days: int,
+        scale: float, display: bool, date_only: bool,
+    ) -> None:
+        try:
+            res = fetch_klines(
+                base, interval, days=days,
+                proxy=self.app.cfg.get("proxy", ""), min_bars=1,
+            )
+            count = write_csv(
+                self.out_path, res.bars,  # type: ignore[arg-type]
+                scale=scale, display_prices=display, date_only=date_only,
+            )
+            self.after(0, lambda: self._done(res, count))
+        except Exception as exc:
+            self.after(0, lambda e=exc: self._error(e))
+
+    def _done(self, res, count: int) -> None:
+        self.busy = False
+        self.progress.stop()
+        self.status_var.set("")
+        messagebox.showinfo(
+            "导出完成",
+            f"已导出 {count:,} 根 K 线" + chr(10)
+            + f"数据源：{res.provider} {res.pair}" + chr(10)
+            + f"文件：{self.out_path}",
+            parent=self,
+        )
+        if messagebox.askyesno("打开文件夹", "要打开 CSV 所在文件夹吗？", parent=self.app):
+            os.startfile(str(self.out_path.parent))  # type: ignore[attr-defined]
+        self.destroy()
+
+    def _error(self, exc: Exception) -> None:
+        self.busy = False
+        self.progress.stop()
+        self.btn_start.configure(state="normal")
+        self.status_var.set("")
+        messagebox.showerror("导出失败", str(exc), parent=self)
 
 
 class MinuteDialog(tk.Toplevel):
