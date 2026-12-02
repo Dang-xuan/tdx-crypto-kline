@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.5.1"
+APP_TITLE = "通达信行情工具 v1.5.2"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -734,7 +734,7 @@ class AddDialog(tk.Toplevel):
                 "添加成功",
                 summary + chr(10) + chr(10)
                 + "要现在写入近 30 天的 5 分钟线吗？" + chr(10)
-                + "（写入后 5/15/30/60 分钟周期都能看）",
+                + "（写入后 5 分钟直接看，30/60 分钟用“多分钟”）",
                 parent=self,
             )
         else:
@@ -1046,8 +1046,9 @@ class MinuteDialog(tk.Toplevel):
         ttk.Label(
             frm,
             text=(
-                "通达信的 5分 / 15分 / 30分 / 60分 周期都读这份 5 分钟数据，"
-                "15/30/60 分钟由通达信自动合并。" + nl
+                "5 分钟图直接读这份数据。" + nl
+                + "标准 15/30/60 分钟会按 A 股交易时段合并，24 小时品种会折叠夜间 K 线；"
+                + "要看 30/60 分钟请用：右键图表 → 周期 → 多分钟，或直接用 2 小时。" + nl
                 + "时间是 UTC（00:00~23:55），价格和放大倍数与日线一致。"
             ),
             wraplength=650,
@@ -1077,7 +1078,7 @@ class MinuteDialog(tk.Toplevel):
         )
         combo.pack(side="left", padx=(8, 12))
         ttk.Label(
-            row, text="1 天 288 根；选多久，5/15/30/60 分钟就能往前翻多久",
+            row, text="1 天 288 根；选多久，5 分钟和多分钟周期就能往前翻多久",
             foreground="#6b7280",
         ).pack(side="left")
 
@@ -1150,8 +1151,8 @@ class MinuteDialog(tk.Toplevel):
             + f"数据源：{res.provider} {res.pair}" + chr(10)
             + f"K线：{info['bars']:,} 根" + chr(10)
             + f"区间：{info['first']} ~ {info['last']}" + chr(10) + chr(10)
-            + f"打开通达信，输入 {self.code}，"
-            + "按 5分 / 15分 / 30分 / 60分 查看。",
+            + f"打开通达信，输入 {self.code}，5 分钟直接看；"
+            + "30/60 分钟请用“右键 → 周期 → 多分钟”。",
             parent=self.app,
         )
         self.destroy()
