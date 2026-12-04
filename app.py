@@ -11,7 +11,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from core import (
     TdxError,
@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.6.2"
+APP_TITLE = "通达信行情工具 v1.6.3"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -68,8 +68,11 @@ SOURCE_CHOICES = [
     "KuCoin",
     "Kraken",
     "MEXC",
-    "OpenMarket",
 ]
+
+EXPORT_SOURCE_CHOICES = [
+    "自动（按顺序）",
+] + [s for s in SOURCE_CHOICES if not s.startswith("自动")]
 
 SCALE_CHOICES = [
     "自动", "×1", "×10", "×100", "×1,000", "×10,000", "×100,000",
@@ -154,7 +157,6 @@ def load_config() -> dict:
         "tdx_root": "",
         "proxy": "",
         "keep_backups": 30,
-        "openmarket_key": "",
     }
     if CONFIG_FILE.exists():
         try:
@@ -279,11 +281,6 @@ class App(tk.Tk):
         bottom.pack(fill="x")
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left")
-        ttk.Label(
-            bottom,
-            text="日线：Binance/OKX/Bitget/Bitfinex/KuCoin/Kraken/MEXC + Yahoo 日股；5分钟：Binance/Bitget/MEXC/KuCoin/OKX",
-            foreground="#6b7280",
-        ).pack(side="right")
 
     # ---------- 状态 ----------
 
@@ -464,11 +461,7 @@ class App(tk.Tk):
             if market == "jp":
                 res = fetch_jp_daily(base, proxy=self.cfg.get("proxy", ""))
             else:
-                res = fetch_daily(
-                    base, quote,
-                    proxy=self.cfg.get("proxy", ""),
-                    openmarket_key=self.cfg.get("openmarket_key", ""),
-                )
+                res = fetch_daily(base, quote, proxy=self.cfg.get("proxy", ""))
             self.manager.update_instrument(code, res.bars)  # type: ignore[union-attr]
             meta = self.manager.load_meta()  # type: ignore[union-attr]
             info = meta.get(code, {})
@@ -564,7 +557,7 @@ class AddDialog(tk.Toplevel):
         e = ttk.Entry(frm, textvariable=self.symbol_var, width=28)
         e.grid(row=0, column=1, sticky="w", **pad)
         e.focus_set()
-        ttk.Label(frm, text="例如 XMR、BTC；日股 7203 / ^N225").grid(row=0, column=2, sticky="w", **pad)
+        ttk.Label(frm, text="日股 / 加密 / 美股").grid(row=0, column=2, sticky="w", **pad)
 
         ttk.Label(frm, text="计价货币（日股忽略）").grid(row=1, column=0, sticky="w", **pad)
         self.quote_var = tk.StringVar(value="AUTO")
@@ -582,9 +575,6 @@ class AddDialog(tk.Toplevel):
             width=18, state="readonly",
         )
         self.source_combo.pack(side="left", padx=(6, 8))
-        ttk.Button(src, text="OpenMarket Key...", command=self.set_openmarket_key).pack(
-            side="left"
-        )
         self.source_combo.bind("<<ComboboxSelected>>", lambda e: self._on_source_change())
 
         ttk.Label(frm, text="品种简称").grid(row=3, column=0, sticky="w", **pad)
@@ -621,40 +611,12 @@ class AddDialog(tk.Toplevel):
         self.scale_var.trace_add("write", lambda *a: self._apply_scale_preview())
         self.bind("<Return>", lambda e: self.fetch())
 
-    def set_openmarket_key(self) -> None:
-        current = self.app.cfg.get("openmarket_key", "")
-        key = simpledialog.askstring(
-            "OpenMarket API Key",
-            "粘贴 OpenMarket 账户里的 API Key：\n"
-            "（X-OpenMarket-Key，免费计划也有）",
-            initialvalue=current,
-            show="*",
-            parent=self,
-        )
-        if key is None:
-            return
-        self.app.cfg["openmarket_key"] = key.strip()
-        save_config(self.app.cfg)
-        if key.strip():
-            self.source_var.set("OpenMarket")
-            self._set_preview("OpenMarket Key 已保存，点“获取数据”查询。")
-        else:
-            self._set_preview("已清空 OpenMarket Key。")
-
     def _on_source_change(self) -> None:
         self.result = None
         self.btn_add.configure(state="disabled")
-        if self.source_var.get() == "OpenMarket" and not self.app.cfg.get("openmarket_key"):
-            self.set_openmarket_key()
-        if self.source_var.get() == "OpenMarket":
-            self._set_preview(
-                "OpenMarket 免费套餐历史只有 7 天，日线通常不够 30 根；"
-                "日线建议用“自动”或 Binance/Bitfinex，5 分钟线可以用 OpenMarket。"
-            )
-        else:
-            self._set_preview(
-                f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
-            )
+        self._set_preview(
+            f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
+        )
 
     def _on_symbol_change(self) -> None:
         text = self.symbol_var.get().strip()
@@ -681,10 +643,6 @@ class AddDialog(tk.Toplevel):
         is_jp = is_jp_symbol(text)
         self.market = "jp" if is_jp else "crypto"
         source = self.source_var.get()
-        if source == "OpenMarket" and not self.app.cfg.get("openmarket_key"):
-            self.set_openmarket_key()
-            if not self.app.cfg.get("openmarket_key"):
-                return
         source = "auto" if source.startswith("自动") else source
         self.busy = True
         self.btn_fetch.configure(state="disabled")
@@ -711,7 +669,6 @@ class AddDialog(tk.Toplevel):
                     text, quote,
                     proxy=self.app.cfg.get("proxy", ""),
                     source=source,
-                    openmarket_key=self.app.cfg.get("openmarket_key", ""),
                 )
             self.after(0, lambda: self._fetch_done(res))
         except Exception as exc:
@@ -849,7 +806,7 @@ class ExportDialog(tk.Toplevel):
                 self.market = self.meta.get("market", "crypto")
 
         self.title("导出 CSV")
-        self.geometry("700x480")
+        self.geometry("700x520")
         self.resizable(False, False)
         self.transient(app)
         self.grab_set()
@@ -900,6 +857,18 @@ class ExportDialog(tk.Toplevel):
 
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=4)
+        ttk.Label(row, text="数据源", width=12).pack(side="left")
+        self.source_var = tk.StringVar(value=EXPORT_SOURCE_CHOICES[0])
+        ttk.Combobox(
+            row, textvariable=self.source_var, values=EXPORT_SOURCE_CHOICES,
+            width=20, state="readonly",
+        ).pack(side="left", padx=(0, 8))
+        ttk.Label(
+            row, text="自动按顺序取第一个有数据的平台", foreground="#6b7280"
+        ).pack(side="left")
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=4)
         ttk.Label(row, text="历史天数", width=12).pack(side="left")
         self.days_var = tk.StringVar(value="30")
         days_box = ttk.Combobox(
@@ -933,7 +902,7 @@ class ExportDialog(tk.Toplevel):
         ttk.Label(
             frm,
             text=(
-                "数据源会自动选择：Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX。" + nl
+                "数据源可以选“自动”，也可以指定 Binance / OKX / Bitfinex 等。" + nl
                 + "导出不会修改通达信文件，通达信开着也能用。"
             ),
             foreground="#6b7280",
@@ -1018,6 +987,8 @@ class ExportDialog(tk.Toplevel):
         use_scale = self.scale if (self.inst and base == self.default_base) else 1.0
         display = bool(self.display_var.get()) and use_scale > 1
         date_only = interval in ("1d", "1w")
+        source = self.source_var.get()
+        source = "auto" if source.startswith("自动") else source
 
         out_dir = DATA_ROOT / "export"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1042,20 +1013,19 @@ class ExportDialog(tk.Toplevel):
         self.status_var.set(f"正在获取 {base} 的 {interval} 数据...")
         threading.Thread(
             target=self._worker,
-            args=(base, interval, days, use_scale, display, date_only),
+            args=(base, interval, days, use_scale, display, date_only, source),
             daemon=True,
         ).start()
 
     def _worker(
         self, base: str, interval: str, days: int,
-        scale: float, display: bool, date_only: bool,
+        scale: float, display: bool, date_only: bool, source: str,
     ) -> None:
         try:
             res = fetch_klines(
                 base, interval, days=days,
                 proxy=self.app.cfg.get("proxy", ""), min_bars=1,
-                progress=self._progress,
-                openmarket_key=self.app.cfg.get("openmarket_key", ""),
+                progress=self._progress, source=source,
             )
             self.after(0, lambda: self.status_var.set("正在写 CSV..."))
             count = write_csv(
@@ -1216,7 +1186,6 @@ class MinuteDialog(tk.Toplevel):
             res = fetch_klines(
                 base, "5m", days=days,
                 proxy=self.app.cfg.get("proxy", ""),
-                openmarket_key=self.app.cfg.get("openmarket_key", ""),
             )
             info = self.app.manager.write_5m(  # type: ignore[union-attr]
                 self.code, res.bars, res.provider, res.pair, days

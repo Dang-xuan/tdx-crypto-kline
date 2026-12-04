@@ -303,140 +303,6 @@ def _kraken(base: str, timeout: int, proxy: str):
     return FetchResult("Kraken", pair, "USD", bars)
 
 
-OPENMARKET_URL = "https://api.openmarket.xyz/v1/points"
-OPENMARKET_USAGE_URL = "https://api.openmarket.xyz/v1/usage"
-_OPENMARKET_HISTORY: dict[str, int] = {}
-OPENMARKET_INTERVALS = {
-    "1m": "MINUTE",
-    "5m": "FIVE_MINUTES",
-    "15m": "FIFTEEN_MINUTES",
-    "30m": "THIRTY_MINUTES",
-    "1h": "HOUR",
-    "4h": "FOUR_HOURS",
-    "1d": "DAY",
-    "1w": "WEEK",
-}
-
-
-def _openmarket_history_days(key: str, timeout: int, proxy: str) -> int:
-    """按 /v1/usage 的每分钟额度推断套餐历史深度（Free 7 / Basic 30 / Standard 90 / Advanced 365）。"""
-    if key in _OPENMARKET_HISTORY:
-        return _OPENMARKET_HISTORY[key]
-    days = 7
-    try:
-        data = _http_json(
-            OPENMARKET_USAGE_URL,
-            timeout=min(int(timeout), 10),
-            proxy=proxy,
-            attempts=1,
-            headers={"X-OpenMarket-Key": key},
-        )
-        limit = int((data or {}).get("limit") or 10)
-        if limit >= 1000:
-            days = 365
-        elif limit >= 300:
-            days = 90
-        elif limit >= 100:
-            days = 30
-    except Exception:
-        pass
-    _OPENMARKET_HISTORY[key] = days
-    return days
-
-
-def _openmarket_candles(
-    base: str, interval: str, start_ms: int, end_ms: int,
-    timeout: int, proxy: str, key: str,
-) -> tuple[list[Bar], str]:
-    """OpenMarket Data API：一次请求取回区间内全部 K 线。"""
-    api_interval = OPENMARKET_INTERVALS.get(interval)
-    if not api_interval:
-        raise ProviderError(f"OpenMarket 不支持 {interval}")
-    if not key:
-        raise ProviderError("OpenMarket 需要 API Key，请先在“数据源”里设置")
-    max_days = _openmarket_history_days(key, timeout, proxy)
-    safe_days = max(1, max_days - 1)  # 边界日可能被接口判为超范围
-    min_start = end_ms - safe_days * 86_400_000
-    if start_ms < min_start:
-        start_ms = min_start
-    attempts = [
-        ("BINANCE", f"{base}USDT", "USDT"),
-        ("OKEX", f"{base}-USDT", "USDT"),
-        ("BITGET", f"{base}USDT", "USDT"),
-        ("BYBIT_SPOT", f"{base}USDT", "USDT"),
-        ("BITFINEX", f"t{base}USD", "USD"),
-        ("COINBASE", f"{base}-USD", "USD"),
-        ("GATE_IO", f"{base}_USDT", "USDT"),
-    ]
-    errors: list[str] = []
-    for exchange, symbol, quote in attempts:
-        params = urllib.parse.urlencode({
-            "type": "TRADE_SIDE_AGNOSTIC_AGG",
-            "exchange": exchange,
-            "rawSymbol": symbol,
-            "interval": api_interval,
-            "from": start_ms // 1000,
-            "period": max(1, (end_ms - start_ms) // 1000),
-        })
-        try:
-            data = _http_json(
-                f"{OPENMARKET_URL}?{params}",
-                timeout=min(int(timeout), 15),
-                proxy=proxy,
-                attempts=1,
-                headers={"X-OpenMarket-Key": key},
-            )
-        except ProviderError as exc:
-            errors.append(f"{exchange} {symbol}: {exc}")
-            text = str(exc).lower()
-            if "401" in text or "api key" in text:
-                raise ProviderError("OpenMarket API Key 无效，请重新设置")
-            if "time range" in text:
-                raise ProviderError(
-                    f"OpenMarket 当前套餐最多 {max_days} 天历史，不能查询更早的数据。"
-                )
-            continue
-        series = (data or {}).get("series") or [] if isinstance(data, dict) else []
-        bars: list[Bar] = []
-        for item in series:
-            for point in item.get("points") or []:
-                pt = point.get("Point") or {}
-                try:
-                    sec = int(pt["timestamp"]["s"])
-                    stamp = dt.datetime.fromtimestamp(
-                        sec, tz=dt.timezone.utc
-                    ).replace(tzinfo=None)
-                    o = float(pt["open"])
-                    h = float(pt["high"])
-                    l = float(pt["low"])
-                    c = float(pt["close"])
-                    v = float(pt.get("volume") or 0)
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    continue
-                bars.append(Bar(
-                    stamp.date(), o, h, l, c, v, v * c, ts=stamp
-                ))
-        bars = _clean_minute_bars(bars) if interval not in ("1d", "1w") else _clean_bars(bars)
-        if bars:
-            return bars, f"{exchange}:{symbol}"
-    raise ProviderError("OpenMarket 无数据（" + "；".join(errors[-4:]) + "）")
-
-
-def _openmarket(base: str, timeout: int, proxy: str, key: str = ""):
-    end_ms = int(time.time() * 1000)
-    start_ms = int(dt.datetime(2010, 1, 1, tzinfo=dt.timezone.utc).timestamp() * 1000)
-    bars, pair = _openmarket_candles(base, "1d", start_ms, end_ms, timeout, proxy, key)
-    if len(bars) < MIN_BARS:
-        days = _openmarket_history_days(key, timeout, proxy)
-        raise ProviderError(
-            f"OpenMarket 当前套餐最多 {days} 天历史，日线只有 {len(bars)} 根，"
-            f"不够 {MIN_BARS} 根；请升级套餐，或换其他数据源。"
-        )
-    sym = pair.split(":")[-1]
-    quote = "USDT" if sym.endswith("USDT") else "USD"
-    return FetchResult("OpenMarket", pair, quote, bars)
-
-
 def _kucoin(base: str, timeout: int, proxy: str):
     symbol = f"{base}-USDT"
     now = int(time.time())
@@ -1021,19 +887,6 @@ def _bitfinex_klines(base: str, interval: str, start_ms: int, end_ms: int,
     return _clean_minute_bars(bars)
 
 
-def _openmarket_klines(
-    base: str, interval: str, start_ms: int, end_ms: int,
-    timeout: int, proxy: str, progress: Callable[[int], None] | None = None,
-    key: str = "",
-) -> list[Bar]:
-    bars, _ = _openmarket_candles(
-        base, interval, start_ms, end_ms, timeout, proxy, key
-    )
-    if progress:
-        progress(len(bars))
-    return bars
-
-
 def fetch_klines(
     symbol: str,
     interval: str = "5m",
@@ -1042,7 +895,7 @@ def fetch_klines(
     proxy: str = "",
     min_bars: int = 100,
     progress: Callable[[str, int, int], None] | None = None,
-    openmarket_key: str = "",
+    source: str = "auto",
 ) -> FetchResult:
     """抓取分钟线。按 Binance → Bitget → MEXC → KuCoin → OKX 的顺序尝试。"""
     if interval not in INTERVALS:
@@ -1060,22 +913,18 @@ def fetch_klines(
         ("MEXC", _mexc_klines, "mexc"),
         ("KuCoin", _kucoin_klines, "kucoin"),
         ("OKX", _okx_klines, "okx"),
-        (
-            "OpenMarket",
-            lambda b, i, s, e, t, p, pr: _openmarket_klines(
-                b, i, s, e, t, p, pr, openmarket_key
-            ),
-            "openmarket",
-        ),
     ]
+    wanted = (source or "auto").strip().lower()
+    if wanted not in ("auto", "自动", "自动（按顺序）", "自动（数据最多）"):
+        usable = [p for p in providers if spec.get(p[2])]
+        providers = [p for p in usable if p[0].lower() == wanted]
+        if not providers:
+            raise ProviderError(f"数据源 {source} 不支持 {interval} 周期")
     errors: list[str] = []
     started = time.time()
     deadline = started + 110
     for name, func, key in providers:
-        if key == "openmarket":
-            if not openmarket_key or interval not in OPENMARKET_INTERVALS:
-                continue
-        elif not spec.get(key):
+        if not spec.get(key):
             continue
         if time.time() > deadline:
             errors.append(f"{name}: 跳过（总耗时超过 110 秒）")
@@ -1116,7 +965,6 @@ def fetch_daily(
     timeout: int = 25,
     proxy: str = "",
     source: str = "auto",
-    openmarket_key: str = "",
 ) -> FetchResult:
     base, embedded_quote = normalize_symbol(symbol)
     q = (quote or "AUTO").strip().upper()
@@ -1138,14 +986,6 @@ def fetch_daily(
             ("KuCoin", _kucoin),
             ("MEXC", _mexc),
         ]
-    if openmarket_key:
-        manual_om = (source or "").strip().lower() == "openmarket"
-        om_days = _openmarket_history_days(openmarket_key, timeout, proxy)
-        if manual_om or om_days >= MIN_BARS:
-            candidates.append(
-                ("OpenMarket", lambda b, t, p: _openmarket(b, t, p, openmarket_key))
-            )
-
     seen: set[str] = set()
     unique: list[tuple[str, Callable[[str, int, str], FetchResult]]] = []
     for name, func in candidates:
@@ -1156,9 +996,7 @@ def fetch_daily(
     if wanted not in ("auto", "自动", "自动（数据最多）"):
         unique = [(name, func) for name, func in unique if name.lower() == wanted]
         if not unique:
-            raise ProviderError(
-                f"数据源 {source} 不可用；请检查计价货币，或先设置 OpenMarket API Key。"
-            )
+            raise ProviderError(f"数据源 {source} 不可用，请检查计价货币。")
     if not unique:
         raise ProviderError("没有可用的数据源")
 
@@ -1200,7 +1038,6 @@ def fetch_daily(
         "KuCoin": 4,
         "Kraken": 5,
         "MEXC": 6,
-        "OpenMarket": 7,
     }
     # 先比 K 线数量；数量相同，取历史起点更早的；再按平台优先级。
     results.sort(
