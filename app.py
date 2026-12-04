@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.6.0"
+APP_TITLE = "通达信行情工具 v1.6.1"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -646,9 +646,15 @@ class AddDialog(tk.Toplevel):
         self.btn_add.configure(state="disabled")
         if self.source_var.get() == "OpenMarket" and not self.app.cfg.get("openmarket_key"):
             self.set_openmarket_key()
-        self._set_preview(
-            f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
-        )
+        if self.source_var.get() == "OpenMarket":
+            self._set_preview(
+                "OpenMarket 免费套餐历史只有 7 天，日线通常不够 30 根；"
+                "日线建议用“自动”或 Binance/Bitfinex，5 分钟线可以用 OpenMarket。"
+            )
+        else:
+            self._set_preview(
+                f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
+            )
 
     def _on_symbol_change(self) -> None:
         text = self.symbol_var.get().strip()

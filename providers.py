@@ -304,6 +304,8 @@ def _kraken(base: str, timeout: int, proxy: str):
 
 
 OPENMARKET_URL = "https://api.openmarket.xyz/v1/points"
+OPENMARKET_USAGE_URL = "https://api.openmarket.xyz/v1/usage"
+_OPENMARKET_HISTORY: dict[str, int] = {}
 OPENMARKET_INTERVALS = {
     "1m": "MINUTE",
     "5m": "FIVE_MINUTES",
@@ -316,6 +318,32 @@ OPENMARKET_INTERVALS = {
 }
 
 
+def _openmarket_history_days(key: str, timeout: int, proxy: str) -> int:
+    """按 /v1/usage 的每分钟额度推断套餐历史深度（Free 7 / Basic 30 / Standard 90 / Advanced 365）。"""
+    if key in _OPENMARKET_HISTORY:
+        return _OPENMARKET_HISTORY[key]
+    days = 7
+    try:
+        data = _http_json(
+            OPENMARKET_USAGE_URL,
+            timeout=min(int(timeout), 10),
+            proxy=proxy,
+            attempts=1,
+            headers={"X-OpenMarket-Key": key},
+        )
+        limit = int((data or {}).get("limit") or 10)
+        if limit >= 1000:
+            days = 365
+        elif limit >= 300:
+            days = 90
+        elif limit >= 100:
+            days = 30
+    except Exception:
+        pass
+    _OPENMARKET_HISTORY[key] = days
+    return days
+
+
 def _openmarket_candles(
     base: str, interval: str, start_ms: int, end_ms: int,
     timeout: int, proxy: str, key: str,
@@ -326,6 +354,11 @@ def _openmarket_candles(
         raise ProviderError(f"OpenMarket 不支持 {interval}")
     if not key:
         raise ProviderError("OpenMarket 需要 API Key，请先在“数据源”里设置")
+    max_days = _openmarket_history_days(key, timeout, proxy)
+    safe_days = max(1, max_days - 1)  # 边界日可能被接口判为超范围
+    min_start = end_ms - safe_days * 86_400_000
+    if start_ms < min_start:
+        start_ms = min_start
     attempts = [
         ("BINANCE", f"{base}USDT", "USDT"),
         ("OKEX", f"{base}-USDT", "USDT"),
@@ -358,6 +391,10 @@ def _openmarket_candles(
             text = str(exc).lower()
             if "401" in text or "api key" in text:
                 raise ProviderError("OpenMarket API Key 无效，请重新设置")
+            if "time range" in text:
+                raise ProviderError(
+                    f"OpenMarket 当前套餐最多 {max_days} 天历史，不能查询更早的数据。"
+                )
             continue
         series = (data or {}).get("series") or [] if isinstance(data, dict) else []
         bars: list[Bar] = []
@@ -390,7 +427,11 @@ def _openmarket(base: str, timeout: int, proxy: str, key: str = ""):
     start_ms = int(dt.datetime(2010, 1, 1, tzinfo=dt.timezone.utc).timestamp() * 1000)
     bars, pair = _openmarket_candles(base, "1d", start_ms, end_ms, timeout, proxy, key)
     if len(bars) < MIN_BARS:
-        raise ProviderError("OpenMarket 日线数据不足")
+        days = _openmarket_history_days(key, timeout, proxy)
+        raise ProviderError(
+            f"OpenMarket 当前套餐最多 {days} 天历史，日线只有 {len(bars)} 根，"
+            f"不够 {MIN_BARS} 根；请升级套餐，或换其他数据源。"
+        )
     sym = pair.split(":")[-1]
     quote = "USDT" if sym.endswith("USDT") else "USD"
     return FetchResult("OpenMarket", pair, quote, bars)

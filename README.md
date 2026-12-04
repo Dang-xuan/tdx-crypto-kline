@@ -74,6 +74,8 @@
 
 - 点“添加品种”窗口里的 **“OpenMarket Key...”**，粘贴账户设置里的 API Key（请求头 `X-OpenMarket-Key`）
 - 免费计划也提供 API Key；Key 保存在本机 `config.json`
+- **免费套餐历史只有 7 天**：日线不够 30 根，日线建议用“自动”或 Binance/Bitfinex；5 分钟线可以用 7 天
+- Basic / Standard / Advanced 套餐历史分别为 30 / 90 / 365 天
 - 选 **OpenMarket** 可以只查它；选“自动”时它也会参与比较
 - 支持 1分钟 / 5分钟 / 15分钟 / 30分钟 / 1小时 / 4小时 / 1天 / 1周
 
