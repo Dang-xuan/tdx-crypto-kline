@@ -1139,9 +1139,12 @@ def fetch_daily(
             ("MEXC", _mexc),
         ]
     if openmarket_key:
-        candidates.append(
-            ("OpenMarket", lambda b, t, p: _openmarket(b, t, p, openmarket_key))
-        )
+        manual_om = (source or "").strip().lower() == "openmarket"
+        om_days = _openmarket_history_days(openmarket_key, timeout, proxy)
+        if manual_om or om_days >= MIN_BARS:
+            candidates.append(
+                ("OpenMarket", lambda b, t, p: _openmarket(b, t, p, openmarket_key))
+            )
 
     seen: set[str] = set()
     unique: list[tuple[str, Callable[[str, int, str], FetchResult]]] = []
