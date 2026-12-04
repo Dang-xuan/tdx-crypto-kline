@@ -11,7 +11,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from core import (
     TdxError,
@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.5.2"
+APP_TITLE = "通达信行情工具 v1.6.0"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -57,6 +57,18 @@ KLINE_CHOICES = [
     ("12小时", "12h"),
     ("1天", "1d"),
     ("1周", "1w"),
+]
+
+SOURCE_CHOICES = [
+    "自动（数据最多）",
+    "Binance",
+    "OKX",
+    "Bitget",
+    "Bitfinex",
+    "KuCoin",
+    "Kraken",
+    "MEXC",
+    "OpenMarket",
 ]
 
 SCALE_CHOICES = [
@@ -142,6 +154,7 @@ def load_config() -> dict:
         "tdx_root": "",
         "proxy": "",
         "keep_backups": 30,
+        "openmarket_key": "",
     }
     if CONFIG_FILE.exists():
         try:
@@ -451,7 +464,11 @@ class App(tk.Tk):
             if market == "jp":
                 res = fetch_jp_daily(base, proxy=self.cfg.get("proxy", ""))
             else:
-                res = fetch_daily(base, quote, proxy=self.cfg.get("proxy", ""))
+                res = fetch_daily(
+                    base, quote,
+                    proxy=self.cfg.get("proxy", ""),
+                    openmarket_key=self.cfg.get("openmarket_key", ""),
+                )
             self.manager.update_instrument(code, res.bars)  # type: ignore[union-attr]
             meta = self.manager.load_meta()  # type: ignore[union-attr]
             info = meta.get(code, {})
@@ -556,39 +573,82 @@ class AddDialog(tk.Toplevel):
             width=10, state="readonly",
         ).grid(row=1, column=1, sticky="w", **pad)
 
-        ttk.Label(frm, text="品种简称").grid(row=2, column=0, sticky="w", **pad)
-        self.name_var = tk.StringVar()
-        ttk.Entry(frm, textvariable=self.name_var, width=28).grid(row=2, column=1, sticky="w", **pad)
-        ttk.Label(frm, text="最多 8 个英文字符").grid(row=2, column=2, sticky="w", **pad)
+        src = ttk.Frame(frm)
+        src.grid(row=2, column=0, columnspan=5, sticky="we", padx=14, pady=6)
+        ttk.Label(src, text="数据源").pack(side="left")
+        self.source_var = tk.StringVar(value=SOURCE_CHOICES[0])
+        self.source_combo = ttk.Combobox(
+            src, textvariable=self.source_var, values=SOURCE_CHOICES,
+            width=18, state="readonly",
+        )
+        self.source_combo.pack(side="left", padx=(6, 8))
+        ttk.Button(src, text="OpenMarket Key...", command=self.set_openmarket_key).pack(
+            side="left"
+        )
+        self.source_combo.bind("<<ComboboxSelected>>", lambda e: self._on_source_change())
 
-        ttk.Label(frm, text="价格放大").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Label(frm, text="品种简称").grid(row=3, column=0, sticky="w", **pad)
+        self.name_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.name_var, width=28).grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(frm, text="最多 8 个英文字符").grid(row=3, column=2, sticky="w", **pad)
+
+        ttk.Label(frm, text="价格放大").grid(row=4, column=0, sticky="w", **pad)
         self.scale_var = tk.StringVar(value="自动")
         ttk.Combobox(
             frm, textvariable=self.scale_var, values=SCALE_CHOICES,
             width=18, state="readonly",
-        ).grid(row=3, column=1, sticky="w", **pad)
+        ).grid(row=4, column=1, sticky="w", **pad)
         ttk.Label(frm, text="低价币自动放大，K线形状和指标不变").grid(
-            row=3, column=2, sticky="w", **pad
+            row=4, column=2, sticky="w", **pad
         )
 
         self.preview = tk.Text(frm, height=7, width=70, font=("Consolas", 9), wrap="word")
-        self.preview.grid(row=4, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
+        self.preview.grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
         self.preview.insert("1.0", "先点“获取数据”，程序会同时查询各平台，自动选历史最长的一家。")
         self.preview.configure(state="disabled")
 
         bar = ttk.Frame(frm)
-        bar.grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(8, 4))
+        bar.grid(row=6, column=0, columnspan=3, sticky="we", padx=14, pady=(8, 4))
         self.btn_fetch = ttk.Button(bar, text="获取数据", command=self.fetch)
         self.btn_fetch.pack(side="left")
         self.btn_add = ttk.Button(bar, text="添加", command=self.add, state="disabled")
         self.btn_add.pack(side="left", padx=8)
         ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
         self.progress = ttk.Progressbar(frm, mode="indeterminate")
-        self.progress.grid(row=6, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 2))
+        self.progress.grid(row=7, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 2))
 
         self.symbol_var.trace_add("write", lambda *a: self._on_symbol_change())
         self.scale_var.trace_add("write", lambda *a: self._apply_scale_preview())
         self.bind("<Return>", lambda e: self.fetch())
+
+    def set_openmarket_key(self) -> None:
+        current = self.app.cfg.get("openmarket_key", "")
+        key = simpledialog.askstring(
+            "OpenMarket API Key",
+            "粘贴 OpenMarket 账户里的 API Key：\n"
+            "（X-OpenMarket-Key，免费计划也有）",
+            initialvalue=current,
+            show="*",
+            parent=self,
+        )
+        if key is None:
+            return
+        self.app.cfg["openmarket_key"] = key.strip()
+        save_config(self.app.cfg)
+        if key.strip():
+            self.source_var.set("OpenMarket")
+            self._set_preview("OpenMarket Key 已保存，点“获取数据”查询。")
+        else:
+            self._set_preview("已清空 OpenMarket Key。")
+
+    def _on_source_change(self) -> None:
+        self.result = None
+        self.btn_add.configure(state="disabled")
+        if self.source_var.get() == "OpenMarket" and not self.app.cfg.get("openmarket_key"):
+            self.set_openmarket_key()
+        self._set_preview(
+            f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
+        )
 
     def _on_symbol_change(self) -> None:
         text = self.symbol_var.get().strip()
@@ -614,26 +674,39 @@ class AddDialog(tk.Toplevel):
             return
         is_jp = is_jp_symbol(text)
         self.market = "jp" if is_jp else "crypto"
+        source = self.source_var.get()
+        if source == "OpenMarket" and not self.app.cfg.get("openmarket_key"):
+            self.set_openmarket_key()
+            if not self.app.cfg.get("openmarket_key"):
+                return
+        source = "auto" if source.startswith("自动") else source
         self.busy = True
         self.btn_fetch.configure(state="disabled")
         self.btn_add.configure(state="disabled")
         self.progress.start(12)
         if is_jp:
             self._set_preview("正在查询 Yahoo Finance 日股日线...")
-        else:
+        elif source == "auto":
             self._set_preview("正在同时查询各平台，自动选历史最长（约 20~40 秒）...")
+        else:
+            self._set_preview(f"正在查询 {source} 的日线...")
         threading.Thread(
             target=self._fetch_worker,
-            args=(text, self.quote_var.get(), is_jp),
+            args=(text, self.quote_var.get(), is_jp, source),
             daemon=True,
         ).start()
 
-    def _fetch_worker(self, text: str, quote: str, is_jp: bool) -> None:
+    def _fetch_worker(self, text: str, quote: str, is_jp: bool, source: str) -> None:
         try:
             if is_jp:
                 res = fetch_jp_daily(text, proxy=self.app.cfg.get("proxy", ""))
             else:
-                res = fetch_daily(text, quote, proxy=self.app.cfg.get("proxy", ""))
+                res = fetch_daily(
+                    text, quote,
+                    proxy=self.app.cfg.get("proxy", ""),
+                    source=source,
+                    openmarket_key=self.app.cfg.get("openmarket_key", ""),
+                )
             self.after(0, lambda: self._fetch_done(res))
         except Exception as exc:
             self.after(0, lambda e=exc: self._fetch_error(e))
@@ -643,6 +716,8 @@ class AddDialog(tk.Toplevel):
         self.progress.stop()
         self.btn_fetch.configure(state="normal")
         self.result = res
+        if self.source_var.get().startswith("自动") and res.provider in SOURCE_CHOICES:
+            self.source_var.set(res.provider)
         self.market = "jp" if res.quote == "JPY" else "crypto"
         self.auto_scale = suggest_scale(res.bars)
         self.scale_var.set("自动")
@@ -974,6 +1049,7 @@ class ExportDialog(tk.Toplevel):
                 base, interval, days=days,
                 proxy=self.app.cfg.get("proxy", ""), min_bars=1,
                 progress=self._progress,
+                openmarket_key=self.app.cfg.get("openmarket_key", ""),
             )
             self.after(0, lambda: self.status_var.set("正在写 CSV..."))
             count = write_csv(
@@ -1132,7 +1208,9 @@ class MinuteDialog(tk.Toplevel):
         try:
             base = self.meta.get("base") or infer_base_quote(self.inst.name)[0]
             res = fetch_klines(
-                base, "5m", days=days, proxy=self.app.cfg.get("proxy", "")
+                base, "5m", days=days,
+                proxy=self.app.cfg.get("proxy", ""),
+                openmarket_key=self.app.cfg.get("openmarket_key", ""),
             )
             info = self.app.manager.write_5m(  # type: ignore[union-attr]
                 self.code, res.bars, res.provider, res.pair, days

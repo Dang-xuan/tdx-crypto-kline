@@ -7,7 +7,7 @@
 ## 功能
 
 - 添加任意加密货币：XMR、BTC、ETH、SOL、BNB、XRP、DOGE 等
-- 自动查询 Binance / Bitfinex / Bitget / MEXC / KuCoin / OKX / Kraken，选**历史 K 线最多**的一家
+- 数据源可选：自动选历史最多，也可手动指定 Binance / OKX / Bitget / Bitfinex / KuCoin / Kraken / MEXC / OpenMarket
 - **5 分钟线**：7~180 天；30/60 分钟用通达信“多分钟”自定义周期查看
 - **导出 CSV**：1分钟 ~ 1周自选周期，Excel、TradingView、Python 都能直接用
 - 支持更新、删除、还原备份
@@ -56,7 +56,9 @@
 
 ## 数据源
 
-**日线**同时查询以下平台，自动选历史 K 线最多的一家；数量相同取起点更早的：
+添加品种窗口有 **“数据源”下拉框**：选“自动（数据最多）”时同时查询以下平台，自动选历史 K 线最多的一家，查完把下拉框切到这家；不想用可以手动改选其他平台再点“获取数据”。
+
+**日线**查询以下平台，数量相同取起点更早的：
 
 - **Binance**（USDT，最多约 8000 根，THENA/THE 等）
 - **OKX**（USDT，最多约 400 根）
@@ -66,18 +68,26 @@
 - **Kraken**（USD，约 720 根）
 - **MEXC**（USDT，约 1000 根）
 - **Yahoo Finance**（日股，日线全历史，拆股调整）
+- **OpenMarket**（Binance/OKX/Bitget/Bitfinex/Coinbase 等现货，需 API Key；免费计划也给 Key）
+
+### OpenMarket
+
+- 点“添加品种”窗口里的 **“OpenMarket Key...”**，粘贴账户设置里的 API Key（请求头 `X-OpenMarket-Key`）
+- 免费计划也提供 API Key；Key 保存在本机 `config.json`
+- 选 **OpenMarket** 可以只查它；选“自动”时它也会参与比较
+- 支持 1分钟 / 5分钟 / 15分钟 / 30分钟 / 1小时 / 4小时 / 1天 / 1周
 
 THENA 的交易所代码是 **THE**，输入 `THENA` 会自动映射到 `THE`，币安交易对是 `THEUSDT`。
 
 计价货币：
 
-- `AUTO`：四家都查，选历史最长
-- `USD`：只查 Bitfinex / Kraken
-- `USDT`：只查 KuCoin / MEXC
+- `AUTO`：所有平台都查，选历史最长
+- `USD`：只查 Bitfinex / Kraken（以及 OpenMarket 的 USD 对）
+- `USDT`：只查 Binance / OKX / Bitget / KuCoin / MEXC
 
 日线按 UTC 日期切分，USDT 与 USD 报价会有轻微差异，看趋势不受影响。
 
-**5 分钟线**按 `Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX` 的顺序尝试，取第一个有数据的平台；XMR 这类币安已下架的币会自动落到 Bitfinex。
+**5 分钟线**按 `Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX → OpenMarket` 的顺序尝试，取第一个有数据的平台；XMR 这类币安已下架的币会自动落到 Bitfinex。设置 OpenMarket Key 后，5 分钟线和 CSV 导出也会在需要时使用它。
 
 ## 5 分钟线（30/60 分钟用“多分钟”）
 
@@ -85,7 +95,7 @@ THENA 的交易所代码是 **THE**，输入 `THENA` 会自动映射到 `THE`，
 
 - 通达信 5 分钟图直接读这份数据；标准 30/60 分钟请改用“多分钟”自定义周期
 - 时间是 **UTC**（00:00~23:55），和日线使用同一套价格、同一个放大倍数
-- 数据源自动选择：Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX
+- 数据源自动选择：Binance → Bitfinex → Bitget → MEXC → KuCoin → OKX → OpenMarket
 - 写入位置：`<TDX>\vipdoc\sz\fzline\sz397xxx.lc5`
 - 一条 5 分钟记录 **32 字节**：
 

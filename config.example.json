@@ -1,5 +1,6 @@
 {
   "tdx_root": "",
   "proxy": "",
-  "keep_backups": 30
+  "keep_backups": 30,
+  "openmarket_key": ""
 }
