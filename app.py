@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.6.4"
+APP_TITLE = "通达信行情工具 v1.6.5"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -878,7 +878,7 @@ class ExportDialog(tk.Toplevel):
         )
         days_box.pack(side="left", padx=(0, 8))
         ttk.Label(
-            row, text="可以直接输入数字；1分钟建议不超过 30 天",
+            row, text="可以直接输入；交易所没有更早数据时按实际返回",
             foreground="#6b7280",
         ).pack(side="left")
 

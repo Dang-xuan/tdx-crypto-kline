@@ -901,10 +901,11 @@ def fetch_klines(
     if interval not in INTERVALS:
         raise ProviderError(f"暂不支持周期 {interval}")
     base, _ = normalize_symbol(symbol)
-    days = max(1, min(int(days), 365))
+    spec = INTERVALS[interval]
+    max_days = max(1, min(3650, int(200_000 * spec["ms"] / 86_400_000)))
+    days = max(1, min(int(days), max_days))
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - days * 86400 * 1000
-    spec = INTERVALS[interval]
     total_bars = max(1, int(days * 86_400_000 / spec["ms"]))
     providers = [
         ("Binance", _binance_klines, "binance"),
