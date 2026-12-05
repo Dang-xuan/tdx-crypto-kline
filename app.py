@@ -35,7 +35,7 @@ from providers import (
     normalize_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.6.3"
+APP_TITLE = "通达信行情工具 v1.6.4"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -411,9 +411,9 @@ class App(tk.Tk):
         MinuteDialog(self, code)
 
     def on_export(self) -> None:
-        if self.busy or not self.manager:
+        if self.busy:
             return
-        ExportDialog(self, self.selected_code())
+        ExportDialog(self, self.selected_code() if self.manager else None)
 
     def on_add(self) -> None:
         if self.busy:
