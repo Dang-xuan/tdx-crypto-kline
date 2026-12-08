@@ -217,6 +217,160 @@ def fetch_jp_daily(text: str, timeout: int = 25, proxy: str = "") -> FetchResult
     return FetchResult("Yahoo Finance", symbol, "JPY", bars)
 
 
+US_ALIASES = {
+    "SPX": "^GSPC",
+    "GSPC": "^GSPC",
+    "NDX": "^NDX",
+    "IXIC": "^IXIC",
+    "DJI": "^DJI",
+    "DOW": "^DJI",
+}
+
+
+def normalize_us_symbol(text: str) -> str:
+    s = (text or "").strip().upper().replace(" ", "")
+    s = re.sub(r"\.US$", "", s)
+    s = US_ALIASES.get(s, s)
+    if s.startswith("^"):
+        return s
+    s = s.replace(".", "-")
+    if re.fullmatch(r"[A-Z][A-Z0-9\-]{0,9}", s):
+        return s
+    raise ProviderError("美股代码格式：AAPL / TSLA / BRK-B，指数用 ^GSPC / ^IXIC")
+
+
+def _clean_yahoo_bars(bars: Iterable[Bar]) -> list[Bar]:
+    by_ts: dict[dt.datetime, Bar] = {}
+    for bar in bars:
+        if not all(isinstance(x, (int, float)) for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        if not all(x > 0 for x in (bar.open, bar.high, bar.low, bar.close)):
+            continue
+        ts = bar.ts or dt.datetime.combine(bar.date, dt.time())
+        high = max(bar.high, bar.open, bar.close, bar.low)
+        low = min(bar.low, bar.open, bar.close, bar.high)
+        amount = bar.amount if bar.amount > 0 else bar.volume * bar.close
+        by_ts[ts] = Bar(
+            ts.date(), float(bar.open), float(high), float(low), float(bar.close),
+            max(0.0, float(bar.volume)), max(0.0, float(amount)), ts=ts,
+        )
+    return [by_ts[t] for t in sorted(by_ts)]
+
+
+def _yahoo_bars(
+    symbol: str, interval: str, days: int, timeout: int, proxy: str
+) -> list[Bar]:
+    now = int(time.time()) + 86400
+    period1 = 0 if days <= 0 else now - days * 86400
+    encoded = urllib.parse.quote(symbol)
+    errors = []
+    data = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v8/finance/chart/{encoded}"
+            f"?period1={period1}&period2={now}&interval={interval}&events=div%2Csplits"
+        )
+        try:
+            data = _http_json(url, timeout=timeout, proxy=proxy)
+            break
+        except ProviderError as exc:
+            errors.append(f"{host}: {exc}")
+            data = None
+    if data is None:
+        raise ProviderError("Yahoo Finance 无数据（" + "；".join(errors) + "）")
+    chart = data.get("chart") or {}
+    if chart.get("error"):
+        err = chart["error"]
+        raise ProviderError(f"Yahoo Finance: {err.get('description') or err.get('code')}")
+    results = chart.get("result") or []
+    if not results:
+        raise ProviderError("Yahoo Finance 没有返回结果")
+    result = results[0]
+    stamps = result.get("timestamp") or []
+    indicators = result.get("indicators") or {}
+    quotes = indicators.get("quote") or [{}]
+    q = quotes[0] if quotes else {}
+    opens = q.get("open") or []
+    highs = q.get("high") or []
+    lows = q.get("low") or []
+    closes = q.get("close") or []
+    volumes = q.get("volume") or []
+    bars: list[Bar] = []
+    for i, stamp in enumerate(stamps):
+        try:
+            o = opens[i]
+            h = highs[i]
+            l = lows[i]
+            c = closes[i]
+        except IndexError:
+            continue
+        if None in (o, h, l, c):
+            continue
+        try:
+            ts = dt.datetime.fromtimestamp(
+                int(stamp), tz=dt.timezone.utc
+            ).replace(tzinfo=None)
+            v = volumes[i] if i < len(volumes) and volumes[i] is not None else 0
+            v = float(v)
+            bars.append(Bar(ts.date(), float(o), float(h), float(l), float(c), v, v * float(c), ts=ts))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return _clean_yahoo_bars(bars)
+
+
+YAHOO_INTERVALS = {
+    "1m": ("1m", 7),
+    "5m": ("5m", 60),
+    "15m": ("15m", 60),
+    "30m": ("30m", 60),
+    "1h": ("60m", 60),
+    "1d": ("1d", 0),
+    "1w": ("1wk", 0),
+}
+
+
+def fetch_us_daily(text: str, timeout: int = 25, proxy: str = "") -> FetchResult:
+    symbol = normalize_us_symbol(text)
+    bars = _yahoo_bars(symbol, "1d", 0, timeout, proxy)
+    if len(bars) < MIN_BARS:
+        raise ProviderError("Yahoo Finance 美股数据不足")
+    return FetchResult("Yahoo Finance", symbol, "USD", bars)
+
+
+def fetch_jp_klines(
+    text: str, interval: str, timeout: int = 25, proxy: str = "", days: int = 60
+) -> FetchResult:
+    symbol = normalize_jp_symbol(text)
+    if interval not in YAHOO_INTERVALS:
+        raise ProviderError(f"Yahoo Finance 不支持 {interval}")
+    yf_interval, max_days = YAHOO_INTERVALS[interval]
+    if max_days:
+        days = min(max(1, days), max_days)
+    else:
+        days = max(1, days)
+    bars = _yahoo_bars(symbol, yf_interval, days, timeout, proxy)
+    if len(bars) < 2:
+        raise ProviderError("Yahoo Finance 日股数据不足")
+    return FetchResult("Yahoo Finance", symbol, "JPY", bars)
+
+
+def fetch_us_klines(
+    text: str, interval: str, timeout: int = 25, proxy: str = "", days: int = 60
+) -> FetchResult:
+    symbol = normalize_us_symbol(text)
+    if interval not in YAHOO_INTERVALS:
+        raise ProviderError(f"Yahoo Finance 不支持 {interval}")
+    yf_interval, max_days = YAHOO_INTERVALS[interval]
+    if max_days:
+        days = min(max(1, days), max_days)
+    else:
+        days = max(1, days)
+    bars = _yahoo_bars(symbol, yf_interval, days, timeout, proxy)
+    if len(bars) < 2:
+        raise ProviderError("Yahoo Finance 美股数据不足")
+    return FetchResult("Yahoo Finance", symbol, "USD", bars)
+
+
 def _clean_bars(bars: Iterable[Bar]) -> list[Bar]:
     by_date: dict[dt.date, Bar] = {}
     for bar in bars:

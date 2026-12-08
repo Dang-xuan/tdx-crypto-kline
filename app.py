@@ -29,13 +29,16 @@ from providers import (
     ProviderError,
     fetch_daily,
     fetch_jp_daily,
+    fetch_jp_klines,
     fetch_klines,
-    is_jp_symbol,
+    fetch_us_daily,
+    fetch_us_klines,
     normalize_jp_symbol,
     normalize_symbol,
+    normalize_us_symbol,
 )
 
-APP_TITLE = "通达信行情工具 v1.6.5"
+APP_TITLE = "通达信行情工具 v1.7.0"
 if getattr(sys, "frozen", False):
     # PyInstaller onefile 运行时 __file__ 在临时解压目录，
     # 配置、备份、导出的 TXT 必须放在 exe 同目录。
@@ -443,6 +446,10 @@ class App(tk.Tk):
             base = meta.get("base") or normalize_jp_symbol(name)
             quote = "JPY"
             prompt = f"从 Yahoo Finance 更新 {base} 的日股日线？"
+        elif market == "us":
+            base = meta.get("base") or normalize_us_symbol(name)
+            quote = "USD"
+            prompt = f"从 Yahoo Finance 更新 {base} 的美股日线？"
         else:
             base = meta.get("base") or infer_base_quote(name)[0]
             quote = meta.get("quote") or infer_base_quote(name)[1]
@@ -460,6 +467,8 @@ class App(tk.Tk):
         try:
             if market == "jp":
                 res = fetch_jp_daily(base, proxy=self.cfg.get("proxy", ""))
+            elif market == "us":
+                res = fetch_us_daily(base, proxy=self.cfg.get("proxy", ""))
             else:
                 res = fetch_daily(base, quote, proxy=self.cfg.get("proxy", ""))
             self.manager.update_instrument(code, res.bars)  # type: ignore[union-attr]
@@ -559,12 +568,23 @@ class AddDialog(tk.Toplevel):
         e.focus_set()
         ttk.Label(frm, text="日股 / 加密 / 美股").grid(row=0, column=2, sticky="w", **pad)
 
-        ttk.Label(frm, text="计价货币（日股忽略）").grid(row=1, column=0, sticky="w", **pad)
+        row1 = ttk.Frame(frm)
+        row1.grid(row=1, column=0, columnspan=5, sticky="we", padx=14, pady=6)
+        ttk.Label(row1, text="市场").pack(side="left")
+        self.market_var = tk.StringVar(value="加密")
+        self.market_combo = ttk.Combobox(
+            row1, textvariable=self.market_var, values=["加密", "日股", "美股"],
+            width=8, state="readonly",
+        )
+        self.market_combo.pack(side="left", padx=(6, 16))
+        ttk.Label(row1, text="计价货币").pack(side="left")
         self.quote_var = tk.StringVar(value="AUTO")
-        ttk.Combobox(
-            frm, textvariable=self.quote_var, values=["AUTO", "USD", "USDT"],
+        self.quote_combo = ttk.Combobox(
+            row1, textvariable=self.quote_var, values=["AUTO", "USD", "USDT"],
             width=10, state="readonly",
-        ).grid(row=1, column=1, sticky="w", **pad)
+        )
+        self.quote_combo.pack(side="left", padx=(6, 0))
+        self.market_combo.bind("<<ComboboxSelected>>", lambda e: self._on_market_change())
 
         src = ttk.Frame(frm)
         src.grid(row=2, column=0, columnspan=5, sticky="we", padx=14, pady=6)
@@ -618,14 +638,38 @@ class AddDialog(tk.Toplevel):
             f"已选择数据源：{self.source_var.get()}，请点“获取数据”。"
         )
 
+    def _on_market_change(self) -> None:
+        market = self.market_var.get()
+        if market == "加密":
+            self.quote_combo.configure(state="readonly")
+            self.source_combo.configure(state="readonly", values=SOURCE_CHOICES)
+            self.source_var.set(SOURCE_CHOICES[0])
+        else:
+            self.quote_combo.configure(state="disabled")
+            self.source_combo.configure(state="disabled", values=["Yahoo Finance"])
+            self.source_var.set("Yahoo Finance")
+        self.result = None
+        self.btn_add.configure(state="disabled")
+        self._on_symbol_change()
+        self._set_preview(f"市场：{market}，请点“获取数据”。")
+
     def _on_symbol_change(self) -> None:
         text = self.symbol_var.get().strip()
-        if text:
-            try:
+        if not text:
+            return
+        market = self.market_var.get()
+        try:
+            if market == "美股":
+                base = normalize_us_symbol(text)
+                self.name_var.set(base.replace("^", "")[:8])
+            elif market == "日股":
+                base = normalize_jp_symbol(text).replace(".T", "").replace("^", "")
+                self.name_var.set(base[:8])
+            else:
                 base, quote = normalize_symbol(text)
                 self.name_var.set((base + ("" if quote == "AUTO" else quote))[:8])
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     def _set_preview(self, text: str) -> None:
         self.preview.configure(state="normal")
@@ -638,11 +682,13 @@ class AddDialog(tk.Toplevel):
             return
         text = self.symbol_var.get().strip()
         if not text:
-            messagebox.showwarning("提示", "请输入代码，例如 XMR 或日股 7203。", parent=self)
+            messagebox.showwarning("提示", "请输入代码，例如 BTC / 7203 / AAPL。", parent=self)
             return
-        is_jp = is_jp_symbol(text)
-        self.market = "jp" if is_jp else "crypto"
-        source = self.source_var.get()
+        market = self.market_var.get()
+        is_jp = market == "日股"
+        is_us = market == "美股"
+        self.market = {"加密": "crypto", "日股": "jp", "美股": "us"}[market]
+        source = "Yahoo Finance" if (is_jp or is_us) else self.source_var.get()
         source = "auto" if source.startswith("自动") else source
         self.busy = True
         self.btn_fetch.configure(state="disabled")
@@ -650,20 +696,24 @@ class AddDialog(tk.Toplevel):
         self.progress.start(12)
         if is_jp:
             self._set_preview("正在查询 Yahoo Finance 日股日线...")
+        elif is_us:
+            self._set_preview("正在查询 Yahoo Finance 美股日线...")
         elif source == "auto":
             self._set_preview("正在同时查询各平台，自动选历史最长（约 20~40 秒）...")
         else:
             self._set_preview(f"正在查询 {source} 的日线...")
         threading.Thread(
             target=self._fetch_worker,
-            args=(text, self.quote_var.get(), is_jp, source),
+            args=(text, self.quote_var.get(), market, source),
             daemon=True,
         ).start()
 
-    def _fetch_worker(self, text: str, quote: str, is_jp: bool, source: str) -> None:
+    def _fetch_worker(self, text: str, quote: str, market: str, source: str) -> None:
         try:
-            if is_jp:
+            if market == "日股":
                 res = fetch_jp_daily(text, proxy=self.app.cfg.get("proxy", ""))
+            elif market == "美股":
+                res = fetch_us_daily(text, proxy=self.app.cfg.get("proxy", ""))
             else:
                 res = fetch_daily(
                     text, quote,
@@ -679,9 +729,11 @@ class AddDialog(tk.Toplevel):
         self.progress.stop()
         self.btn_fetch.configure(state="normal")
         self.result = res
+        self.market = {"加密": "crypto", "日股": "jp", "美股": "us"}[
+            self.market_var.get()
+        ]
         if self.source_var.get().startswith("自动") and res.provider in SOURCE_CHOICES:
             self.source_var.set(res.provider)
-        self.market = "jp" if res.quote == "JPY" else "crypto"
         self.auto_scale = suggest_scale(res.bars)
         self.scale_var.set("自动")
         self._apply_scale_preview()
@@ -693,7 +745,19 @@ class AddDialog(tk.Toplevel):
         res = self.result
         scale = scale_from_text(self.scale_var.get(), self.auto_scale)
         raw = res.bars[-1].close
-        if res.quote == "JPY":
+        if self.market == "us":
+            symbol = normalize_us_symbol(self.symbol_var.get())
+            base = symbol.replace("^", "")
+            self.name_var.set(make_scaled_name(base, scale))
+            lines = [
+                f"市场：美股    Yahoo Finance    {res.pair}",
+                f"区间：{res.bars[0].date} ~ {res.bars[-1].date}    共 {len(res.bars)} 根日线",
+                f"最新收盘：{raw:.4f} USD",
+                f"价格放大：{format_scale(scale)}    →    显示价格：{raw * scale:.4f}",
+                f"将写入：代码自动分配（397xxx），简称 {self.name_var.get()}",
+                "美股为拆股调整后的价格；成交量单位股。",
+            ]
+        elif self.market == "jp":
             symbol = normalize_jp_symbol(self.symbol_var.get())
             base = symbol.replace(".T", "").replace("^", "")
             self.name_var.set(make_scaled_name(base, scale))
@@ -736,12 +800,13 @@ class AddDialog(tk.Toplevel):
         if not name:
             messagebox.showwarning("提示", "请填写品种简称。", parent=self)
             return
-        if self.result.quote == "JPY":
+        market = self.market
+        if market == "jp":
             base = normalize_jp_symbol(self.symbol_var.get())
-            market = "jp"
+        elif market == "us":
+            base = normalize_us_symbol(self.symbol_var.get())
         else:
             base, _ = normalize_symbol(self.symbol_var.get())
-            market = "crypto"
         scale = scale_from_text(self.scale_var.get(), self.auto_scale)
         try:
             self.app.manager.ensure_closed()  # type: ignore[union-attr]
@@ -767,7 +832,7 @@ class AddDialog(tk.Toplevel):
             + f"启动通达信后，输入 {inst.code} 回车即可打开 K 线。" + chr(10)
             + f"真实价格 = 显示价格 ÷ {scale:g}。"
         )
-        if self.result.quote != "JPY":
+        if self.market == "crypto":
             want5m = messagebox.askyesno(
                 "添加成功",
                 summary + chr(10) + chr(10)
@@ -839,6 +904,19 @@ class ExportDialog(tk.Toplevel):
 
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=4)
+        ttk.Label(row, text="市场", width=12).pack(side="left")
+        self.market_var = tk.StringVar(
+            value={"jp": "日股", "us": "美股"}.get(self.market, "加密")
+        )
+        self.market_combo = ttk.Combobox(
+            row, textvariable=self.market_var, values=["加密", "日股", "美股"],
+            width=10, state="readonly",
+        )
+        self.market_combo.pack(side="left", padx=(0, 8))
+        self.market_combo.bind("<<ComboboxSelected>>", lambda e: self._on_market_change())
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=4)
         ttk.Label(row, text="币种代码", width=12).pack(side="left")
         self.symbol_var = tk.StringVar(value=self.default_base)
         ttk.Entry(row, textvariable=self.symbol_var, width=22).pack(side="left", padx=(0, 8))
@@ -849,20 +927,22 @@ class ExportDialog(tk.Toplevel):
         ttk.Label(row, text="K线周期", width=12).pack(side="left")
         self.period_var = tk.StringVar(value="5分钟")
         self.period_labels = [label for label, _ in KLINE_CHOICES]
-        ttk.Combobox(
+        self.period_combo = ttk.Combobox(
             row, textvariable=self.period_var, values=self.period_labels,
             width=14, state="readonly",
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.period_combo.pack(side="left", padx=(0, 8))
         ttk.Label(row, text="1分钟 ~ 1周", foreground="#6b7280").pack(side="left")
 
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=4)
         ttk.Label(row, text="数据源", width=12).pack(side="left")
         self.source_var = tk.StringVar(value=EXPORT_SOURCE_CHOICES[0])
-        ttk.Combobox(
+        self.source_combo = ttk.Combobox(
             row, textvariable=self.source_var, values=EXPORT_SOURCE_CHOICES,
             width=20, state="readonly",
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.source_combo.pack(side="left", padx=(0, 8))
         ttk.Label(
             row, text="自动按顺序取第一个有数据的平台", foreground="#6b7280"
         ).pack(side="left")
@@ -930,9 +1010,23 @@ class ExportDialog(tk.Toplevel):
         self.days_var.trace_add("write", lambda *a: self._update_estimate())
         self._update_estimate()
 
-        if self.market == "jp":
-            self.btn_start.configure(state="disabled")
-            self.estimate_var.set("日股暂不支持导出 CSV（当前只支持加密货币）。")
+        if self.market_var.get() != "加密":
+            self._on_market_change()
+
+    def _on_market_change(self) -> None:
+        market = self.market_var.get()
+        if market == "加密":
+            self.period_combo.configure(values=self.period_labels)
+            self.source_combo.configure(state="readonly", values=EXPORT_SOURCE_CHOICES)
+            self.source_var.set(EXPORT_SOURCE_CHOICES[0])
+        else:
+            allowed = ["1分钟", "5分钟", "15分钟", "30分钟", "1小时", "1天", "1周"]
+            self.period_combo.configure(values=allowed)
+            if self.period_var.get() not in allowed:
+                self.period_var.set("1天")
+            self.source_combo.configure(state="disabled", values=["Yahoo Finance"])
+            self.source_var.set("Yahoo Finance")
+        self._update_estimate()
 
     def _interval(self) -> str:
         for label, code in KLINE_CHOICES:
@@ -963,10 +1057,16 @@ class ExportDialog(tk.Toplevel):
             self.estimate_var.set(text)
 
     def start(self) -> None:
-        if self.busy or self.market == "jp":
+        if self.busy:
             return
+        market = self.market_var.get()
         try:
-            base, _ = normalize_symbol(self.symbol_var.get())
+            if market == "美股":
+                base = normalize_us_symbol(self.symbol_var.get())
+            elif market == "日股":
+                base = normalize_jp_symbol(self.symbol_var.get())
+            else:
+                base, _ = normalize_symbol(self.symbol_var.get())
         except ProviderError as exc:
             messagebox.showerror("代码不对", str(exc), parent=self)
             return
@@ -1013,20 +1113,33 @@ class ExportDialog(tk.Toplevel):
         self.status_var.set(f"正在获取 {base} 的 {interval} 数据...")
         threading.Thread(
             target=self._worker,
-            args=(base, interval, days, use_scale, display, date_only, source),
+            args=(base, interval, days, use_scale, display, date_only, source, market),
             daemon=True,
         ).start()
 
     def _worker(
         self, base: str, interval: str, days: int,
-        scale: float, display: bool, date_only: bool, source: str,
+        scale: float, display: bool, date_only: bool, source: str, market: str,
     ) -> None:
         try:
-            res = fetch_klines(
-                base, interval, days=days,
-                proxy=self.app.cfg.get("proxy", ""), min_bars=1,
-                progress=self._progress, source=source,
-            )
+            if market == "美股":
+                res = fetch_us_klines(
+                    base, interval, days=days,
+                    proxy=self.app.cfg.get("proxy", ""),
+                )
+                self.after(0, lambda: self._progress_ui("Yahoo Finance", 1, 1))
+            elif market == "日股":
+                res = fetch_jp_klines(
+                    base, interval, days=days,
+                    proxy=self.app.cfg.get("proxy", ""),
+                )
+                self.after(0, lambda: self._progress_ui("Yahoo Finance", 1, 1))
+            else:
+                res = fetch_klines(
+                    base, interval, days=days,
+                    proxy=self.app.cfg.get("proxy", ""), min_bars=1,
+                    progress=self._progress, source=source,
+                )
             self.after(0, lambda: self.status_var.set("正在写 CSV..."))
             count = write_csv(
                 self.out_path, res.bars,  # type: ignore[arg-type]
